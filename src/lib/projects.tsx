@@ -36,6 +36,18 @@ export const projects: Project[] = [
     featured: true,
   },
   {
+    name: "DONT LET IT HEAR",
+    technologies: [
+      { icon: <SiRobloxstudio />, name: "Roblox Studio" },
+      { icon: <NamedIcon name="luau" dimmed />, name: "Luau" },
+    ],
+    time: "October 2026 - Present",
+    description: "99-player co-op horror game on Roblox. Players wade through 25 flooded sections, generated fresh every round, collecting keys and working puzzles while monsters hunt anyone who splashes. Passed 4.7M visits in its first month.",
+    links: [{ url: "https://www.roblox.com/games/97127381613199", label: "Play" }],
+    featured: true,
+    universeId: 10773866961,
+  },
+  {
     name: "Verde",
     technologies: [
       { icon: <SiRobloxstudio />, name: "Roblox Studio" },

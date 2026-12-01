@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { clamp } from "./utils";
 import type { TokenDay } from "./token-format";
@@ -69,6 +70,17 @@ function buildActivity(buckets: Array<Bucket>): TokenActivity {
   return { bars, totalTokens, totalRequests, totalCost };
 }
 
+async function fetchLiveBuckets(): Promise<Array<Bucket>> {
+  const res = await fetch(`${STATS_BASE}/api/stats/overview?range=30d`, {
+    headers: { Accept: "application/json" },
+    next: { revalidate: 600 },
+  });
+  if (!res.ok) throw new Error(`stats ${res.status}`);
+  const json = await res.json();
+  if (!json?.timeSeries) throw new Error("bad stats payload");
+  return json.timeSeries as Array<Bucket>;
+}
+
 export async function fetchTokenActivity(): Promise<TokenActivity> {
   // 1. hourly poller snapshot (production: Oracle pulls Spark over tailnet)
   const snapshotPath = process.env.TOKEN_SNAPSHOT_PATH;
@@ -81,19 +93,21 @@ export async function fetchTokenActivity(): Promise<TokenActivity> {
       // fall through to live fetch
     }
   }
-  // 2. live stats server (dev on Spark, or any host on the tailnet)
+  // 2. live stats server (dev on Spark, or any host on the tailnet).
+  // omp-stats restarts hourly, so retry once to ride out the restart gap.
   try {
-    const res = await fetch(`${STATS_BASE}/api/stats/overview?range=30d`, {
-      headers: { Accept: "application/json" },
-      next: { revalidate: 600 },
-    });
-    if (!res.ok) throw new Error(`stats ${res.status}`);
-    const json = await res.json();
-    if (!json?.timeSeries) throw new Error("bad stats payload");
-    return buildActivity(json.timeSeries as Array<Bucket>);
-  } catch {
-    // 3. committed snapshot so the chart still shows real recent data.
-    const buckets = (snapshot as { timeSeries: Array<Bucket> }).timeSeries;
-    return buildActivity(buckets);
+    return buildActivity(await fetchLiveBuckets());
+  } catch (err) {
+    await sleep(3000);
+    try {
+      return buildActivity(await fetchLiveBuckets());
+    } catch {
+      // The committed snapshot is weeks old and renders as 0 for the last 30 days.
+      // At runtime, throw instead: a failed ISR revalidation keeps serving the last good page.
+      if (process.env.NEXT_PHASE !== "phase-production-build") throw err;
+    }
   }
+  // 3. build without a stats server: committed snapshot so the build succeeds.
+  const buckets = (snapshot as { timeSeries: Array<Bucket> }).timeSeries;
+  return buildActivity(buckets);
 }

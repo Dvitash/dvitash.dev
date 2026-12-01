@@ -9,6 +9,13 @@ import TokenBars from "@/components/token-bars";
 // featured projects for the homepage
 const selectedWork = [
   {
+    name: "DONT LET IT HEAR",
+    description: "99-player co-op horror game on Roblox. Monsters hunt anyone who splashes across 25 flooded sections, generated fresh every round.",
+    tags: ["Luau", "Roblox", "Game Design"],
+    link: "https://www.roblox.com/games/97127381613199",
+    featured: true,
+  },
+  {
     name: "NASA Research Grant",
     description: "Optimizing 5G channel estimation and beamforming algorithms. Deep neural network architecture for 6G networks.",
     tags: ["Python", "Research", "Telecom"],

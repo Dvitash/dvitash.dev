@@ -37,6 +37,9 @@ const selectedWork = [
   },
 ];
 
+// token usage is read from a file, so nothing else would trigger a refresh
+export const revalidate = 600;
+
 export default async function Home() {
   const [contributions, tokens] = await Promise.all([fetchContributions(), fetchTokenActivity()]);
 

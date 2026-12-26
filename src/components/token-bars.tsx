@@ -57,8 +57,9 @@ function TokenBar({ day, max }: { day: TokenDay; max: number }) {
     month: "short",
     day: "numeric",
     year: "numeric",
+    timeZone: "UTC",
   });
-  const dayName = date.toLocaleDateString("en-US", { weekday: "long" });
+  const dayName = date.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
 
   return (
     <div

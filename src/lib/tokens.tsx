@@ -1,5 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { clamp } from "./utils";
 import type { TokenDay } from "./token-format";
 import snapshot from "./token-snapshot.json";
@@ -34,13 +36,12 @@ function buildActivity(buckets: Array<Bucket>): TokenActivity {
 
   const bars: Array<TokenDay> = [];
   const today = new Date();
-  today.setHours(0, 0, 0, 0);
   let max = 0;
 
   for (let i = LAST_DAYS - 1; i >= 0; i--) {
     const d = new Date(today);
-    d.setDate(d.getDate() - i);
-    const key = d.toISOString().split("T")[0];
+    d.setUTCDate(d.getUTCDate() - i);
+    const key = toDateKey(d.getTime());
     const b = byDate.get(key);
     const tokens = b?.tokens ?? 0;
     if (tokens > max) max = tokens;
@@ -82,18 +83,17 @@ async function fetchLiveBuckets(): Promise<Array<Bucket>> {
 }
 
 export async function fetchTokenActivity(): Promise<TokenActivity> {
-  // 1. hourly poller snapshot (production: Oracle pulls Spark over tailnet)
-  const snapshotPath = process.env.TOKEN_SNAPSHOT_PATH;
-  if (snapshotPath) {
-    try {
-      const raw = readFileSync(snapshotPath, "utf-8");
-      const json = JSON.parse(raw);
-      if (json?.timeSeries) return buildActivity(json.timeSeries as Array<Bucket>);
-    } catch {
-      // fall through to live fetch
-    }
+  // 1. every agent's usage, merged by scripts/collect-token-usage.mjs on a timer
+  const snapshotPath =
+    process.env.TOKEN_SNAPSHOT_PATH ??
+    join(homedir(), ".local/state/dvitash-web/token-usage.json");
+  try {
+    const json = JSON.parse(readFileSync(snapshotPath, "utf-8"));
+    if (json?.timeSeries) return buildActivity(json.timeSeries as Array<Bucket>);
+  } catch {
+    // fall through to live fetch
   }
-  // 2. live stats server (dev on Spark, or any host on the tailnet).
+  // 2. omp-only live stats server, when the collector has never run.
   // omp-stats restarts hourly, so retry once to ride out the restart gap.
   try {
     return buildActivity(await fetchLiveBuckets());

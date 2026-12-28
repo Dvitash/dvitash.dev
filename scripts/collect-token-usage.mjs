@@ -2,23 +2,23 @@
 // Merges daily and hourly token usage from every coding agent into the file the homepage chart
 // and Pi Roam's token timeline read.
 //
-//   omp:     ~/.omp/stats.db
-//   T3 Code: `t3 usage cost` for daily buckets (scans Claude Code, Codex, OpenCode and Antigravity
-//            transcripts, whether or not T3 Code started the session), plus T3's persisted scan,
-//            Antigravity, and OpenCode caches for UTC hourly buckets.
+//   omp:     ~/.omp/stats.db, locally and on each Windows host
+//   T3 Code: on each Windows host, `t3 usage cost` for daily buckets (scans Claude Code, Codex,
+//            OpenCode and Antigravity transcripts, whether or not T3 Code started the session), plus
+//            T3's persisted scan, Antigravity, and OpenCode caches for UTC hourly buckets.
+//            T3 Code is retired on Spark, so `local/t3` is no longer collected; its saved days and
+//            hours carry over untouched in the snapshot as history.
 //
 // omp keeps its own transcripts, which T3 Code does not scan, so the two add up. The one exception
 // is omp driving the Antigravity CLI, which leaves a transcript in both; that is far below 0.1%.
 // Days and hours are UTC, matching `t3 usage`.
 // Each source keeps its last good days and hours, so an offline PC or a restarting server loses nothing.
 import { execFile } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { promisify } from "node:util";
 
-const run = promisify(execFile);
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const WINDOW_DAYS = 31;
@@ -27,9 +27,6 @@ const WINDOW_HOURS = 25;
 const KEEP_HOURS = 48;
 const T3_HOURS_MARKER = "__T3_HOURS__";
 const OUT = process.env.TOKEN_SNAPSHOT_PATH ?? join(homedir(), ".local/state/dvitash-web/token-usage.json");
-const T3_USERDATA_DIR =
-  process.env.T3_USERDATA_DIR ??
-  (process.env.T3CODE_HOME ? join(process.env.T3CODE_HOME, "userdata") : join(homedir(), ".t3", "userdata"));
 const WINDOWS_HOSTS = (process.env.TOKEN_USAGE_WINDOWS_HOSTS ?? "daniel-pc,legion").split(",").filter(Boolean);
 
 const dayKey = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -193,9 +190,6 @@ function readT3HoursFromCaches(fsMod, pathMod, userdataDir, cutoffMs, maxMs) {
   return parsedAny ? hours : null;
 }
 
-const localFs = { readFileSync, readdirSync };
-const localPath = { join };
-
 async function localOmp() {
   const db = new DatabaseSync(join(homedir(), ".omp/stats.db"), { readOnly: true, timeout: 10_000 });
   try {
@@ -206,18 +200,6 @@ async function localOmp() {
   } finally {
     db.close();
   }
-}
-
-async function localT3() {
-  const { stdout } = await run(
-    join(homedir(), ".local/bin/t3"),
-    ["usage", "cost", "--since", since, "--until", until],
-    { timeout: 60_000, maxBuffer: 64 << 20 },
-  );
-  return {
-    days: t3Days(stdout),
-    hours: readT3HoursFromCaches(localFs, localPath, T3_USERDATA_DIR, sinceHourMs, maxHourMs),
-  };
 }
 
 function powershell(host, script, stdinText) {
@@ -289,7 +271,7 @@ console.log(JSON.stringify({
   return { days: ompDays(result.days), hours: ompHours(result.hours) };
 }
 
-const collectors = { "local/omp": localOmp, "local/t3": localT3 };
+const collectors = { "local/omp": localOmp };
 for (const host of WINDOWS_HOSTS) {
   collectors[`${host}/omp`] = () => windowsOmp(host);
   collectors[`${host}/t3`] = () => windowsT3(host);
@@ -349,8 +331,8 @@ for (const { days, hours } of Object.values(sources)) {
   }
 }
 
-// First run with a local source down: leave the site on its fallback instead of publishing a partial chart.
-if (!sources["local/omp"] || !sources["local/t3"]) process.exit(1);
+// First run with the local source down: leave the site on its fallback instead of publishing a partial chart.
+if (!sources["local/omp"]) process.exit(1);
 
 const timeSeries = Object.values(merged).sort((a, b) => a.timestamp - b.timestamp);
 const hourlySeries = Object.values(mergedHours).sort((a, b) => a.timestamp - b.timestamp);

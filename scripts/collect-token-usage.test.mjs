@@ -21,7 +21,7 @@ function localDay(ms) {
   return new Intl.DateTimeFormat("sv-SE").format(ms);
 }
 
-test("takes daily tokens from roam-home while keeping omp requests, cost, and hourly buckets", (t) => {
+test("takes daily tokens from the counter while keeping omp requests, cost, and hourly buckets", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "token-usage-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -61,9 +61,9 @@ test("takes daily tokens from roam-home while keeping omp requests, cost, and ho
     env: {
       ...process.env,
       TOKEN_SNAPSHOT_PATH: out,
-      ROAM_HOME_REPORTS_PATH: reports,
+      TOKEN_USAGE_REPORTS: reports,
       OMP_STATS_DB: ompDb,
-      // offline-pc would fail SSH if the collector didn't respect roam-home's fresh offline state
+      // offline-pc would fail SSH if the collector didn't respect the counter's fresh offline state
       TOKEN_USAGE_WINDOWS_HOSTS: "offline-pc",
     },
   });
@@ -72,22 +72,22 @@ test("takes daily tokens from roam-home while keeping omp requests, cost, and ho
   assert.equal(saved.today, today);
 
   const byDay = new Map(saved.timeSeries.map((b) => [new Date(b.timestamp).toISOString().slice(0, 10), b]));
-  // Day present only in roam-home (e.g. Claude/Codex with zero OMP) still appears with exact tokens
+  // Day present only in the counter (e.g. Claude/Codex with zero OMP) still appears with exact tokens
   assert.deepEqual(byDay.get(twoDaysAgo), { timestamp: Date.parse(twoDaysAgo), tokens: 9000, requests: 0, cost: 0 });
-  // Days in both take tokens from roam-home (not OMP) and keep requests/cost from OMP
+  // Days in both take tokens from the counter (not OMP) and keep requests/cost from OMP
   assert.deepEqual(byDay.get(yesterday), { timestamp: Date.parse(yesterday), tokens: 5000, requests: 1, cost: 3.25 });
   assert.deepEqual(byDay.get(today), { timestamp: Date.parse(today), tokens: 4000, requests: 1, cost: 1.5 });
   // Hourly buckets still come from OMP (both 30m ago and 24h ago fall inside the 25h window)
   assert.ok(saved.hourlySeries.length >= 2);
   assert.equal(saved.hourlySeries.reduce((s, h) => s + h.tokens, 0), 3000);
 
-  // Missing reports.tsv preserves previously saved roam-home days without crashing
+  // Missing reports.tsv preserves previously saved the counter days without crashing
   rmSync(reports);
   execFileSync(process.execPath, [SCRIPT], {
     env: {
       ...process.env,
       TOKEN_SNAPSHOT_PATH: out,
-      ROAM_HOME_REPORTS_PATH: reports,
+      TOKEN_USAGE_REPORTS: reports,
       OMP_STATS_DB: ompDb,
       TOKEN_USAGE_WINDOWS_HOSTS: "",
     },

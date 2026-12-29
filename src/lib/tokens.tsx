@@ -28,14 +28,17 @@ function toDateKey(ts: number): string {
   return new Date(ts).toISOString().split("T")[0];
 }
 
-function buildActivity(buckets: Array<Bucket>): TokenActivity {
+function buildActivity(buckets: Array<Bucket>, endDay?: string): TokenActivity {
   const byDate = new Map<string, Bucket>();
   for (const b of buckets) {
     byDate.set(toDateKey(b.timestamp), b);
   }
 
   const bars: Array<TokenDay> = [];
-  const today = new Date();
+  const today =
+    typeof endDay === "string" && /^\d{4}-\d{2}-\d{2}$/.test(endDay)
+      ? new Date(`${endDay}T00:00:00Z`)
+      : new Date();
   let max = 0;
 
   for (let i = LAST_DAYS - 1; i >= 0; i--) {
@@ -89,7 +92,12 @@ export async function fetchTokenActivity(): Promise<TokenActivity> {
     join(homedir(), ".local/state/dvitash-web/token-usage.json");
   try {
     const json = JSON.parse(readFileSync(snapshotPath, "utf-8"));
-    if (json?.timeSeries) return buildActivity(json.timeSeries as Array<Bucket>);
+    if (json?.timeSeries) {
+      return buildActivity(
+        json.timeSeries as Array<Bucket>,
+        typeof json.today === "string" ? json.today : undefined,
+      );
+    }
   } catch {
     // fall through to live fetch
   }

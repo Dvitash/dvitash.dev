@@ -8,7 +8,7 @@
 //               reach).
 //
 // Each source keeps its last good days, so an offline PC or a restarting server loses nothing. The hours are only ever
-// those of this run: without them the snapshot has no `tokenHours`.
+// those of this run: without them the snapshot has no `tokenHours`, `tokenComputers`, `tokenHistory` or `tokenRecent`.
 import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -226,7 +226,14 @@ writeFileSync(
       generatedAt: new Date(now).toISOString(),
       ...(allAgents?.today ? { today: allAgents.today } : {}),
       timeSeries,
-      ...(rolling ? { tokenHours: rolling.hours, tokenComputers: rolling.computers } : {}),
+      ...(rolling
+        ? {
+            tokenHours: rolling.hours,
+            tokenComputers: rolling.computers,
+            tokenHistory: rolling.history,
+            tokenRecent: rolling.recent,
+          }
+        : {}),
       sources,
     },
     null,

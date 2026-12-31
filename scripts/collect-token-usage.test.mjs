@@ -79,7 +79,7 @@ test("takes daily tokens from the counter while keeping omp requests and cost", 
   // Days in both take tokens from the counter (not OMP) and keep requests/cost from OMP
   assert.deepEqual(byDay.get(yesterday), { timestamp: Date.parse(yesterday), tokens: 5000, requests: 1, cost: 3.25 });
   assert.deepEqual(byDay.get(today), { timestamp: Date.parse(today), tokens: 4000, requests: 1, cost: 1.5 });
-  assert.equal("tokenHours" in saved, false);
+  assert.deepEqual(Object.keys(saved).filter((k) => k.startsWith("token")), []);
 
   // Missing reports.tsv preserves previously saved the counter days without crashing
   rmSync(reports);
@@ -117,4 +117,6 @@ test("publishes the counter's rolling hours, which end at the time of the snapsh
   assert.equal(saved.tokenHours.at(-1).at, end - 3600);
   assert.deepEqual(saved.tokenHours.filter((h) => h.requests), [{ at: end - 7200, tokens: 10, requests: 1 }]);
   assert.deepEqual(saved.tokenComputers.map((c) => c.name), ["Spark"]);
+  assert.deepEqual(saved.tokenHistory, { step: 3600, rows: [] });
+  assert.deepEqual(saved.tokenRecent.rows.filter((r) => r[2]), [[end - 5400, 10, 1]]);
 });

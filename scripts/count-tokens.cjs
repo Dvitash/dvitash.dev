@@ -21,9 +21,10 @@ const calendar = new Intl.DateTimeFormat("sv-SE", {
 const day = (ms) => calendar.format(ms);
 const MINUTE = 60000,
 	HOUR = 60 * MINUTE,
-	HOURS = 720;
-// Minutes are kept a day longer than the rolling hours need.
-const KEEP = (HOURS + 24) * HOUR;
+	HOURS = 720,
+	RECENT = 5 * MINUTE;
+// The coverage looks back a day further than the rolling hours.
+const COVERED = (HOURS + 24) * HOUR;
 const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
 const name = (s) => (typeof s === "string" && s.length <= 256 ? s : "");
 const hash = (s) => require("node:crypto").createHash("sha256").update(s).digest("hex").slice(0, 32);
@@ -265,7 +266,6 @@ function omp(cache, app) {
 			db.prepare(`SELECT timestamp/${MINUTE} m,model,provider,sum(input_tokens) i,sum(output_tokens) o,sum(cache_read_tokens) r,sum(cache_write_tokens) w,count(*) n
       FROM messages WHERE session_file=? GROUP BY 1,2,3`);
 		const save = cache.prepare("INSERT OR REPLACE INTO omp VALUES(?,?,?,?,?,?)");
-		const oldest = (Date.now() - KEEP) / MINUTE;
 		for (const { f, n, t, v } of sessions) {
 			const path = f.replaceAll("\\", "/").split("/sessions/").pop().split("/"),
 				id = basename(path[1] || path[0], ".jsonl")
@@ -282,7 +282,7 @@ function omp(cache, app) {
 				minutes = tally(1);
 			for (const a of scan.iterate(f)) {
 				days.add([day(a.m * MINUTE), name(a.model) || "unknown", a.provider, a.i, a.o, a.r, a.w]);
-				if (a.m >= oldest) minutes.add([a.m, a.i + a.o + a.r + a.w, a.n]);
+				minutes.add([a.m, a.i + a.o + a.r + a.w, a.n]);
 			}
 			save.run(
 				k,
@@ -567,6 +567,9 @@ function collect(output, known) {
     CREATE TABLE IF NOT EXISTS files(file TEXT PRIMARY KEY,size,stamp,state) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,minute,PRIMARY KEY(file,key)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS memo(file TEXT PRIMARY KEY,stamp,data) WITHOUT ROWID`);
+	// REMOVE-AFTER: 2027-01-31 drop once every computer has read OMP's index again: earlier caches hold 31 days of its minutes
+	if (!db.prepare("PRAGMA user_version").get().user_version)
+		db.exec("BEGIN; DELETE FROM omp; DELETE FROM memo; PRAGMA user_version=1; COMMIT");
 	const prior = db.prepare("SELECT * FROM files WHERE file=?"),
 		save = db.prepare("INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
 	const load = db.prepare("SELECT * FROM memo WHERE file=?"),
@@ -740,11 +743,8 @@ function collect(output, known) {
 		snapshot = load.get("snapshot");
 	if (snapshot?.stamp !== stamp) {
 		const rows = tally(6),
-			minutes = tally(4),
-			oldest = (began - KEEP) / MINUTE;
-		const used = (agent, id, fallback, [minute, tokens, requests]) => {
-			if (minute >= oldest) minutes.add([agent, id, fallback, minute, tokens, requests]);
-		};
+			minutes = tally(4);
+		const used = (agent, id, fallback, minute) => minutes.add([agent, id, fallback, ...minute]);
 		for (const a of db.prepare("SELECT * FROM omp").iterate()) {
 			for (const row of JSON.parse(a.rows)) rows.add(["omp", a.id, a.app, ...row]);
 			for (const row of JSON.parse(a.minutes)) used("omp", a.id, 0, row);
@@ -785,10 +785,10 @@ function collect(output, known) {
 		version = hash(data);
 	if (version !== known) for (const row of JSON.parse(data)) output(row);
 	// Usage with a date but no time breaks the hours from that day on. Its log is gone, so only its age repairs that.
-	const undated = db.prepare("SELECT min(date) d FROM events WHERE minute IS NULL AND date>=?").get(day(began - KEEP)).d;
+	const undated = db.prepare("SELECT min(date) d FROM events WHERE minute IS NULL AND date>=?").get(day(began - COVERED)).d;
 	const lost = db
 		.prepare("SELECT min(state ->> '$.lost[0]') t FROM files WHERE state ->> '$.lost[1]'>=?")
-		.get(began - KEEP).t;
+		.get(began - COVERED).t;
 	db.close();
 	// The calendar day starts up to 14 hours before its UTC midnight.
 	const breaks = [began, undated ? Date.parse(undated) - 14 * HOUR : began, lost ?? began];
@@ -902,10 +902,20 @@ function report(rows, today) {
 }
 
 // The rolling hours before `end`, from the same copy of each session as the days. An hour without usage is a zero only
-// when every computer was read through its end; it is left out otherwise.
+// when every computer was read through its end; it is left out otherwise. `recent` splits the last day finer by the same
+// rule. `history` has the hours before those, back to the first usage, and only those with usage: no coverage reaches them.
 function rolling(db, hosts, end) {
+	const slots = (n, size) =>
+		Array.from({ length: n }, (_, s) => ({ at: (end - (n - s) * size) / 1000, tokens: 0, requests: 0 }));
 	const start = end - HOURS * HOUR,
-		slots = Array.from({ length: HOURS }, (_, s) => ({ at: start / 1000 + s * 3600, tokens: 0, requests: 0 }));
+		hours = slots(HOURS, HOUR),
+		recent = slots((24 * HOUR) / RECENT, RECENT),
+		history = new Map();
+	const add = (slot, tokens, requests) => {
+		if (!slot) return;
+		slot.tokens += tokens;
+		slot.requests += requests;
+	};
 	const sessions = db.prepare(`WITH copies AS (SELECT agent,session,device,fallback,sum(tokens) n
       FROM (SELECT agent,session,device,fallback,tokens FROM claims UNION ALL SELECT agent,session,device,fallback,0 FROM minutes)
       GROUP BY agent,session,device,fallback),
@@ -913,10 +923,11 @@ function rolling(db, hosts, end) {
       SELECT data FROM minutes JOIN ranked USING(agent,session,device,fallback) WHERE rank=1`);
 	for (const { data } of sessions.iterate())
 		for (const [minute, tokens, requests] of JSON.parse(data)) {
-			const slot = slots[Math.floor((minute * MINUTE - start) / HOUR)];
-			if (!slot) continue;
-			slot.tokens += tokens;
-			slot.requests += requests;
+			const ms = minute * MINUTE,
+				s = Math.floor((ms - start) / HOUR);
+			if (s < 0 && !history.has(s)) history.set(s, { at: start / 1000 + s * 3600, tokens: 0, requests: 0 });
+			add(s < 0 ? history.get(s) : hours[s], tokens, requests);
+			add(recent[Math.floor((ms - end + 24 * HOUR) / RECENT)], tokens, requests);
 		}
 	const through = db.prepare("SELECT through FROM coverage WHERE id=?");
 	const computers = hosts.map(({ host, name }) => ({
@@ -924,7 +935,15 @@ function rolling(db, hosts, end) {
 		through: Math.floor((through.get(host)?.through ?? 0) / 1000),
 	}));
 	const whole = Math.min(...computers.map((c) => c.through));
-	return { end, hours: slots.filter((s) => s.requests || s.at + 3600 <= whole), computers };
+	const known = (slots, step) => slots.filter((s) => s.requests || s.at + step <= whole);
+	const series = (step, slots) => ({ step, rows: slots.map((s) => [s.at, s.tokens, s.requests]) });
+	return {
+		end,
+		hours: known(hours, 3600),
+		computers,
+		history: series(3600, [...history.values()].sort((a, b) => a.at - b.at)),
+		recent: series(RECENT / 1000, known(recent, RECENT / 1000)),
+	};
 }
 
 // Replace a device atomically. Native logs on any device outrank app fallbacks.

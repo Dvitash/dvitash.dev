@@ -43,6 +43,8 @@ function fixture(t: TestContext) {
 interface Rolling {
 	hours: { at: number; tokens: number; requests: number }[];
 	computers: { name: string; through: number }[];
+	history: { step: number; rows: number[][] };
+	recent: { step: number; rows: number[][] };
 }
 const timestamp = "2026-04-06T02:00:00Z";
 const claude = (id: string, o = 5) => ({
@@ -376,6 +378,69 @@ test("Rolling hours count cache once, split at exact edges, and give quiet hours
 	]);
 	assert.deepEqual(r.hours[1], { at: start / 1000 + 3600, tokens: 0, requests: 0 });
 	assert.ok(r.computers[0]!.through >= end / 1000);
+	assert.deepEqual(r.history, { step: 3600, rows: [[start / 1000 - 3600, 65, 1]] });
+});
+test("History reaches the first usage without zeros, and the last day splits into five minutes that sum to its hours", (t) => {
+	const { append, command, rolling } = fixture(t);
+	const end = minuteNow(),
+		s = end / 1000;
+	append(
+		".claude/projects/x/s.jsonl",
+		...[
+			end - 4000 * hour,
+			end - 4000 * hour + 1,
+			end - 721 * hour,
+			end - 24 * hour - 1,
+			end - 24 * hour,
+			end - hour,
+			end - 300001,
+			end - 300000,
+			end - 1,
+		].map((ms, i) => at(`r${i}`, ms)),
+	);
+	const r = rolling(end);
+	assert.deepEqual(r.history.rows, [
+		[s - 4000 * 3600, 130, 2],
+		[s - 721 * 3600, 65, 1],
+	]);
+	assert.equal(r.recent.step, 300);
+	assert.deepEqual(
+		r.recent.rows.map(([at]) => at),
+		Array.from({ length: 288 }, (_, n) => s - 86400 + n * 300),
+	);
+	assert.deepEqual(
+		r.recent.rows.filter((x) => x[2]),
+		[
+			[s - 86400, 65, 1],
+			[s - 3600, 65, 1],
+			[s - 600, 65, 1],
+			[s - 300, 130, 2],
+		],
+	);
+	assert.deepEqual(
+		r.hours.slice(-24).map((h) => [h.at, h.tokens, h.requests]),
+		r.hours.slice(-24).map((h) => {
+			const inside = r.recent.rows.filter(([at]) => at! >= h.at && at! < h.at + 3600);
+			return [h.at, inside.reduce((n, x) => n + x[1]!, 0), inside.reduce((n, x) => n + x[2]!, 0)];
+		}),
+	);
+	// A computer that was never read leaves the quiet five minutes unknown too.
+	command("ssh", "exit 1");
+	assert.equal(rolling(end, [{ host: "pc", name: "PC" }]).recent.rows.length, 4);
+});
+test("A cache that kept only recent OMP minutes reads the older ones again", (t) => {
+	const { file, rolling } = fixture(t);
+	const end = minuteNow();
+	const index = new DatabaseSync(file(".omp/stats.db"));
+	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','old',${end - 2000 * hour},'gpt-5.6','openai',1,2,3,4);`);
+	index.close();
+	const old = [[end / 1000 - 2000 * 3600, 10, 1]];
+	assert.deepEqual(rolling(end).history.rows, old);
+	const cache = new DatabaseSync(file(".cache/token-usage/usage.db"));
+	cache.exec("UPDATE omp SET minutes='[]'; DELETE FROM memo WHERE file='snapshot'; PRAGMA user_version=0");
+	cache.close();
+	assert.deepEqual(rolling(end).history.rows, old);
 });
 test("Hours of a disconnected computer are lower bounds without zeros until its history is read", (t) => {
 	const { append, command, rolling } = fixture(t);

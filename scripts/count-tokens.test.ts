@@ -428,6 +428,89 @@ test("History reaches the first usage without zeros, and the last day splits int
 	command("ssh", "exit 1");
 	assert.equal(rolling(end, [{ host: "pc", name: "PC" }]).recent.rows.length, 4);
 });
+test("OMP sessions outside its own folder count once, with helper calls, subagents and calls without tokens", (t) => {
+	const { append, file, rolling, run } = fixture(t);
+	const end = minuteNow(),
+		s = end / 1000;
+	const dir = "elsewhere/2026-12-12T17-15-22-964Z_01a26b40-8fd4-7014-8957-a78c7fa18ee4";
+	const usage = (input: number) => ({ input, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: input + 9 });
+	const answer = (id: string, ms: number, u: object) => ({
+		type: "message",
+		id,
+		timestamp: new Date(ms + 60000).toISOString(),
+		message: { role: "assistant", model: "gpt-5.6", provider: "openai", timestamp: ms, usage: u },
+	});
+	const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	append(
+		`${dir}.jsonl`,
+		{ type: "session", cwd: "/work" },
+		answer("copied", end - 800 * hour, usage(1)),
+		answer("own", end - 3 * hour, usage(1)),
+		answer("empty", end - 3 * hour, none),
+		{ type: "model_usage", id: "help", timestamp: new Date(end - 2 * hour).toISOString(), model: "gpt-5.6", provider: "openai", usage: usage(11) },
+	);
+	append(`${dir}/Worker.jsonl`, answer("sub", end - hour, usage(21)));
+	// A fork repeats the call under the same ID and time.
+	append(`${dir.replace("964Z", "965Z").replace("8ee4", "8ee5")}.jsonl`, answer("own", end - 3 * hour, usage(1)));
+	for (const [n, d] of [dir, dir.replace("964Z", "965Z").replace("8ee4", "8ee5"), "gone"].entries())
+		writeFileSync(file(`.omp/agent/custom-session-files/${n}`), file(`${d}.jsonl`));
+	const index = new DatabaseSync(file(".omp/stats.db"));
+	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','copied',${end - 800 * hour},'gpt-5.6','openai',1,2,3,4);`);
+	const expected = [
+		{ at: s - 3 * 3600, tokens: 10, requests: 2 },
+		{ at: s - 2 * 3600, tokens: 20, requests: 1 },
+		{ at: s - 3600, tokens: 30, requests: 1 },
+	];
+	const first = rolling(end);
+	assert.deepEqual(used(first), expected);
+	assert.deepEqual(first.history.rows, [[s - 800 * 3600, 10, 1]]);
+	assert.ok(first.computers[0]!.through >= s);
+	assert.equal(run().totals.tokens, 70);
+	// OMP indexes the session later: still once.
+	index.exec(`INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','own',${end - 3 * hour},'gpt-5.6','openai',1,2,3,4)`);
+	index.close();
+	assert.deepEqual(used(rolling(end)), expected);
+	assert.equal(run().totals.tokens, 70);
+});
+test("Antigravity calls take the time of their step; one without a time is unknown, and older caches are read again", (t) => {
+	const { file, rolling } = fixture(t);
+	const end = minuteNow(),
+		s = end / 1000;
+	const varint = (n: number): number[] => (n < 128 ? [n] : [(n % 128) + 128, ...varint(Math.floor(n / 128))]);
+	const int = (tag: number, n: number) => [...varint(tag * 8), ...varint(n)];
+	const sub = (tag: number, b: number[]) => [...varint(tag * 8 + 2), ...varint(b.length), ...b];
+	const usage = (key: string, input: number) => [...int(2, input), ...int(3, 5), ...sub(11, [...Buffer.from(key)])];
+	const conversation = file(".gemini/antigravity-cli/conversations/c.db");
+	const db = new DatabaseSync(conversation);
+	db.exec("CREATE TABLE gen_metadata(idx,data); CREATE TABLE steps(idx,metadata)");
+	const gen = (idx: number, key: string) =>
+		db.prepare("INSERT INTO gen_metadata VALUES(?,?)").run(idx, Buffer.from(sub(1, [...sub(4, usage(key, 60)), ...sub(9, int(2, 1))])));
+	const step = (idx: number, key: string, seconds: number, tag = 8) =>
+		db.prepare("INSERT INTO steps VALUES(?,?)").run(idx, Buffer.from([...sub(tag, int(1, seconds)), ...sub(9, usage(key, 60))]));
+	gen(0, "a");
+	gen(1, "b");
+	step(0, "a", s - 50 * 3600);
+	step(1, "b", s - 3 * 3600, 1);
+	const expected = [
+		{ at: s - 50 * 3600, tokens: 65, requests: 1 },
+		{ at: s - 3 * 3600, tokens: 65, requests: 1 },
+	];
+	const read = rolling(end);
+	assert.deepEqual(used(read), expected);
+	assert.ok(read.computers[0]!.through >= s);
+
+	const cache = new DatabaseSync(file(".cache/token-usage/usage.db"));
+	cache.exec(`UPDATE events SET minute=${end / 60000 - 1}; DELETE FROM memo WHERE file='snapshot'; PRAGMA user_version=1`);
+	cache.close();
+	assert.deepEqual(used(rolling(end)), expected);
+
+	gen(2, "timeless");
+	db.close();
+	const unknown = rolling(end);
+	assert.deepEqual(used(unknown), expected);
+	assert.ok(unknown.computers[0]!.through <= s - 50 * 3600);
+});
 test("A cache that kept only recent OMP minutes reads the older ones again", (t) => {
 	const { file, rolling } = fixture(t);
 	const end = minuteNow();

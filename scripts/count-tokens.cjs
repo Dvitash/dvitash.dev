@@ -410,6 +410,26 @@ function codex(r, s, ms, emit) {
 		ledger ? 0 : 1,
 	);
 }
+// OMP indexes only its own sessions folder. It registers the sessions kept elsewhere (--session-dir), one file each; a
+// session's subagents are in the folder of its name.
+function* outsideOmp() {
+	const register = join(home, ".omp/agent/custom-session-files");
+	for (const d of dirs(register))
+		for (const line of (attempt(() => fs.readFileSync(join(register, d.name), "utf8")) || "").split("\n")) {
+			const file = line.trim();
+			if (!file.endsWith(".jsonl")) continue;
+			yield file;
+			const agents = [];
+			walk(file.slice(0, -6), (f) => f.endsWith(".jsonl") && agents.push(f));
+			yield* agents;
+		}
+}
+// The name OMP's index gives a session: its ID, then the path of a subagent below it.
+function ompSession(file) {
+	const parts = file.split(/[\\/]/),
+		at = parts.findIndex((p) => /_[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}(\.jsonl)?$/.test(p));
+	return at < 0 ? hash(file) : [basename(parts[at], ".jsonl").split("_").pop(), ...parts.slice(at + 1)].join("/");
+}
 function transcript(agent, file, s, size, emit) {
 	const marker =
 		agent === "codex"
@@ -420,8 +440,20 @@ function transcript(agent, file, s, size, emit) {
 					line.includes('"token_usage_record"')
 			: agent === "grok"
 				? (line) => line.includes('"turn_completed"')
-				: (line) => line.includes('"usage"');
+				: agent === "omp"
+					? (line) => line.includes('"usage"') || line.includes('"type":"session"')
+					: (line) => line.includes('"usage"');
 	s.offset = lines(file, s.offset || 0, size, marker, (r, pos) => {
+		if (agent === "omp") {
+			if (r.type === "session") s.cwd ??= name(r.cwd);
+			const m = r.type === "model_usage" ? r : r.type === "message" && r.message?.role === "assistant" && r.message,
+				u = m?.usage;
+			if (!u) return;
+			const time = typeof m.timestamp === "number" ? m.timestamp : Date.parse(m.timestamp);
+			// The key by which the index knows it.
+			emit(ompSession(file), `${time}:${r.id}`, time, m.model, m.provider, [u.input, u.output, u.cacheRead, u.cacheWrite], s.cwd);
+			return;
+		}
 		const ms =
 			typeof r.timestamp === "number" ? r.timestamp * (r.timestamp < 1e12 ? 1000 : 1) : Date.parse(r.timestamp);
 		if (agent === "codex") return codex(r, s, ms, emit);
@@ -505,9 +537,12 @@ function antigravity(file, emit) {
 	const id = basename(file, ".db"),
 		text = (b) => (b instanceof Uint8Array ? Buffer.from(b).toString() : "");
 	source(file, (db, has) => {
-		const seen = new Map();
-		for (const step of [false, true]) {
-			const table = step ? "steps" : "gen_metadata";
+		const seen = new Map(),
+			times = new Map();
+		// Only the steps have times, so read those first.
+		for (const pass of ["times", "gen_metadata", "steps"]) {
+			const step = pass !== "gen_metadata",
+				table = step ? "steps" : pass;
 			if (!has(table)) continue;
 			for (const r of pages(db, `SELECT idx,${step ? "metadata" : "data"} data FROM ${table}`))
 				attempt(() => {
@@ -516,20 +551,24 @@ function antigravity(file, emit) {
 						: fields(fields(r.data, [1])[1], [4, 9, 17, 19, 21]);
 					const model = step ? fields(meta[24], [8, 12]) : meta;
 					const label = text(model[step ? 12 : 19]) || text(model[step ? 8 : 21]);
-					const ts = fields(step ? meta[8] || meta[1] : fields(meta[9], [4])[4], [1])[1];
+					const own = fields(step ? meta[8] || meta[1] : fields(meta[9], [4])[4], [1])[1];
 					const usages = [meta[step ? 9 : 4], ...(meta[step ? 28 : 17] || []).map((v) => fields(v, [2])[2])];
 					for (const [j, usage] of usages.entries())
 						if (usage) {
 							const a = fields(usage, [1, 2, 3, 4, 5, 7, 9, 10, 11, 12]);
 							const keys = [11, 12, 7].map((k) => text(a[k])).filter(Boolean);
+							if (pass === "times") {
+								for (const k of keys) if (own) times.set(k, own);
+								continue;
+							}
+							const ts = own || times.get(keys.find((k) => times.has(k))),
+								tokens = [a[2], Math.max(a[3] || 0, (a[9] || 0) + (a[10] || 0)), a[5], a[4]];
+							if (!tokens.some(count)) continue;
+							// The file's own time says nothing about this call: leave it out as damaged, which ends the coverage.
+							if (!ts) throw TypeError("Usage without a time");
 							const key = keys.map((k) => seen.get(k)).find(Boolean) || keys[0] || `${id}:${r.idx}:${j}`;
 							for (const k of keys) seen.set(k, key);
-							emit(id, key, ts * 1000 || stat(file).mtimeMs, label || `model-${a[1] || "unknown"}`, "google", [
-								a[2],
-								Math.max(a[3] || 0, (a[9] || 0) + (a[10] || 0)),
-								a[5],
-								a[4],
-							]);
+							emit(id, key, ts * 1000, label || `model-${a[1] || "unknown"}`, "google", tokens);
 						}
 				});
 		}
@@ -568,8 +607,13 @@ function collect(output, known) {
     CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,minute,PRIMARY KEY(file,key)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS memo(file TEXT PRIMARY KEY,stamp,data) WITHOUT ROWID`);
 	// REMOVE-AFTER: 2027-01-31 drop once every computer has read OMP's index again: earlier caches hold 31 days of its minutes
-	if (!db.prepare("PRAGMA user_version").get().user_version)
-		db.exec("BEGIN; DELETE FROM omp; DELETE FROM memo; PRAGMA user_version=1; COMMIT");
+	const { user_version } = db.prepare("PRAGMA user_version").get();
+	if (!user_version) db.exec("BEGIN; DELETE FROM omp; DELETE FROM memo; PRAGMA user_version=1; COMMIT");
+	// REMOVE-AFTER: 2027-01-31 drop once every computer has read Antigravity again: earlier caches hold the file's time.
+	// What has no log any more keeps its day, but its time is unknown.
+	if (user_version < 2)
+		db.exec(`BEGIN; DELETE FROM files WHERE file IN (SELECT file FROM events WHERE agent='antigravity');
+      UPDATE events SET minute=NULL WHERE agent='antigravity'; DELETE FROM memo WHERE file='snapshot'; PRAGMA user_version=2; COMMIT`);
 	const prior = db.prepare("SELECT * FROM files WHERE file=?"),
 		save = db.prepare("INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
 	const load = db.prepare("SELECT * FROM memo WHERE file=?"),
@@ -655,11 +699,12 @@ function collect(output, known) {
 			s.prefix = hash(buf);
 		} else s = {};
 		function emit(id, response, ms, model, provider, tokens, cwd, rank = 0) {
-			if (!name(id) || !name(model) || !Number.isFinite(ms) || !tokens.some(count)) return;
-			const owner = app(id, cwd);
+			// OMP's index counts its calls without tokens as requests too.
+			if (!name(id) || !name(model) || !Number.isFinite(ms) || !(agent === "omp" || tokens.some(count))) return;
+			const owner = app(id.split("/")[0], cwd);
 			put.run(
 				key,
-				hash(`${agent}:${response}`),
+				agent === "omp" ? response : hash(`${agent}:${response}`),
 				id,
 				agent,
 				owner === "terminal" ? origin : owner,
@@ -722,6 +767,7 @@ function collect(output, known) {
 			)
 				attempt(() => parse(file, agent, origin));
 		});
+	for (const file of outsideOmp()) attempt(() => parse(file, "omp", "terminal"));
 	attempt(() =>
 		parse(join(env.XDG_DATA_HOME || join(home, ".local/share"), "opencode/opencode.db"), "opencode", "terminal"),
 	);
@@ -742,6 +788,20 @@ function collect(output, known) {
 	const stamp = hash(ompStamp + JSON.stringify(fallback)),
 		snapshot = load.get("snapshot");
 	if (snapshot?.stamp !== stamp) {
+		// A session copied into or out of OMP's own folder: the index has these calls already.
+		source(ompFile, (index, has) => {
+			if (!has("messages")) return;
+			const indexed = index.prepare("SELECT 1 FROM messages WHERE timestamp=? AND entry_id=? LIMIT 1"),
+				forget = db.prepare("DELETE FROM events WHERE agent='omp' AND key=?");
+			const calls = db.prepare("SELECT DISTINCT key FROM events WHERE agent='omp'").all();
+			const known = calls.filter(({ key }) => {
+				const at = key.indexOf(":");
+				return indexed.get(Number(key.slice(0, at)), key.slice(at + 1));
+			});
+			db.exec("BEGIN");
+			for (const { key } of known) forget.run(key);
+			db.exec("COMMIT");
+		});
 		const rows = tally(6),
 			minutes = tally(4);
 		const used = (agent, id, fallback, minute) => minutes.add([agent, id, fallback, ...minute]);

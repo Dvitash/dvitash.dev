@@ -1,6 +1,7 @@
-// Counts the tokens every agent and app used on this computer, and with `--refresh <dir>` (the computers as JSON on
-// stdin) on the others too, printing one `<days>\t<report JSON>` line per period. It reaches another computer by
-// sending this very file to `node -` or `bun -` over SSH, so it stays one self-contained CommonJS file.
+// Counts the tokens every agent and app used on this computer, and with `--refresh <dir>` (the computers and the end of
+// the rolling hours as JSON on stdin) on the others too, printing one `hours\t<rolling hours JSON>` line and one
+// `<days>\t<report JSON>` line per period. It reaches another computer by sending this very file to `node -` or
+// `bun -` over SSH, so it stays one self-contained CommonJS file.
 // Local or SSH stdin. Only usage, IDs and timestamps leave this computer.
 const fs = require("node:fs"),
 	os = require("node:os"),
@@ -18,6 +19,11 @@ const calendar = new Intl.DateTimeFormat("sv-SE", {
 	day: "2-digit",
 });
 const day = (ms) => calendar.format(ms);
+const MINUTE = 60000,
+	HOUR = 60 * MINUTE,
+	HOURS = 720;
+// Minutes are kept a day longer than the rolling hours need.
+const KEEP = (HOURS + 24) * HOUR;
 const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
 const name = (s) => (typeof s === "string" && s.length <= 256 ? s : "");
 const hash = (s) => require("node:crypto").createHash("sha256").update(s).digest("hex").slice(0, 32);
@@ -46,6 +52,19 @@ function attempt(read) {
 const json = (file) => (fs.existsSync(file) ? attempt(() => JSON.parse(fs.readFileSync(file, "utf8"))) || {} : {});
 const fingerprint = (s) => (s ? `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}` : "");
 const signature = (file) => `${fingerprint(stat(file))}/${fingerprint(stat(`${file}-wal`))}`;
+// Sums the numbers after the first `n` fields of the rows that share those fields. It keeps the rows it is given.
+function tally(n) {
+	const rows = new Map();
+	return {
+		rows,
+		add(row) {
+			const k = JSON.stringify(row.slice(0, n)),
+				sum = rows.get(k);
+			if (!sum) rows.set(k, row);
+			else for (let j = n; j < row.length; j++) sum[j] += row[j];
+		},
+	};
+}
 function* pages(db, query) {
 	const next = db.prepare(`${query} LIMIT 512 OFFSET ?`);
 	for (let offset = 0; ; offset += 512) {
@@ -194,6 +213,7 @@ function owners(memo) {
 								{ claude: "anthropic", antigravity: "google", codex: "openai" }[agent] || agent,
 								...inclusive(u),
 								1,
+								Math.floor(Date.parse(a.ts) / MINUTE),
 							]);
 						});
 				return [bindings, fallback];
@@ -242,9 +262,10 @@ function omp(cache, app) {
 				.map((r) => [r.file, r.stamp]),
 		);
 		const scan =
-			db.prepare(`SELECT timestamp/900000 q,model,provider,sum(input_tokens) i,sum(output_tokens) o,sum(cache_read_tokens) r,sum(cache_write_tokens) w
+			db.prepare(`SELECT timestamp/${MINUTE} m,model,provider,sum(input_tokens) i,sum(output_tokens) o,sum(cache_read_tokens) r,sum(cache_write_tokens) w,count(*) n
       FROM messages WHERE session_file=? GROUP BY 1,2,3`);
-		const save = cache.prepare("INSERT OR REPLACE INTO omp VALUES(?,?,?,?,?)");
+		const save = cache.prepare("INSERT OR REPLACE INTO omp VALUES(?,?,?,?,?,?)");
+		const oldest = (Date.now() - KEEP) / MINUTE;
 		for (const { f, n, t, v } of sessions) {
 			const path = f.replaceAll("\\", "/").split("/sessions/").pop().split("/"),
 				id = basename(path[1] || path[0], ".jsonl")
@@ -257,10 +278,20 @@ function omp(cache, app) {
 			const same = cached.get(k) === stamp && !dirty.has(f);
 			cached.delete(k);
 			if (same) continue;
-			const rows = scan
-				.all(f)
-				.map((a) => [day(a.q * 900000), name(a.model) || "unknown", a.provider, a.i, a.o, a.r, a.w]);
-			save.run(k, dirty.has(f) ? "dirty" : stamp, session, owner, JSON.stringify(rows));
+			const days = tally(3),
+				minutes = tally(1);
+			for (const a of scan.iterate(f)) {
+				days.add([day(a.m * MINUTE), name(a.model) || "unknown", a.provider, a.i, a.o, a.r, a.w]);
+				if (a.m >= oldest) minutes.add([a.m, a.i + a.o + a.r + a.w, a.n]);
+			}
+			save.run(
+				k,
+				dirty.has(f) ? "dirty" : stamp,
+				session,
+				owner,
+				JSON.stringify([...days.rows.values()]),
+				JSON.stringify([...minutes.rows.values()]),
+			);
 		}
 		const drop = cache.prepare("DELETE FROM omp WHERE file=?");
 		for (const k of cached.keys()) drop.run(k);
@@ -288,7 +319,16 @@ function omp(cache, app) {
 				for (const a of extra.all(row.timestamp, row.entry_id))
 					put.run(
 						hash(a.session_file),
-						JSON.stringify([day(a.timestamp), a.model, a.provider, -a.i, -a.o, -a.r, -a.w]),
+						JSON.stringify([
+							Math.floor(a.timestamp / MINUTE),
+							day(a.timestamp),
+							a.model,
+							a.provider,
+							-a.i,
+							-a.o,
+							-a.r,
+							-a.w,
+						]),
 					);
 	});
 }
@@ -500,16 +540,32 @@ function walk(root, visit) {
 	for (const d of dirs(root))
 		if (d.isFile() || d.isDirectory()) d.isFile() ? visit(join(root, d.name)) : walk(join(root, d.name), visit);
 }
+// OMP's index trails its session files by minutes. True once it holds everything they do.
+function syncOmp() {
+	if (!stat(join(home, ".omp"))) return true;
+	const { BUN_BE_BUN: _, ...clean } = env;
+	const sync = { env: clean, stdio: "ignore", timeout: 300000, windowsHide: true };
+	return require("node:child_process").spawnSync("omp", ["stats", "--json"], sync).status === 0;
+}
+// Returns the version of the counted usage, and the time up to which nothing in the rolling hours is missing from it:
+// 0 when a source could not be read this time.
 function collect(output, known) {
+	const began = Date.now(),
+		synced = syncOmp();
 	const db = new Database(join(cacheDir, "usage.db"));
+	const columns = db.prepare("PRAGMA table_info(omp)").all().length;
 	// REMOVE-AFTER: 2027-01-12 drop once legion and daniel-pc have refreshed onto the 5-column omp cache
-	if (db.prepare("PRAGMA table_info(omp)").all().length === 4)
-		db.exec("BEGIN; DROP TABLE omp; DROP TABLE files; ALTER TABLE events RENAME TO legacy; COMMIT");
+	if (columns === 4) db.exec("BEGIN; DROP TABLE omp; DROP TABLE files; ALTER TABLE events RENAME TO legacy; COMMIT");
+	// REMOVE-AFTER: 2027-01-31 drop once every computer has read its logs again for the minutes
+	if (columns === 5)
+		db.exec(
+			"BEGIN; DROP TABLE omp; DELETE FROM files; DELETE FROM memo; ALTER TABLE events ADD COLUMN minute; COMMIT",
+		);
 	db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-    CREATE TABLE IF NOT EXISTS omp(file TEXT PRIMARY KEY,stamp,id,app,rows) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS omp(file TEXT PRIMARY KEY,stamp,id,app,rows,minutes) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS copies(file,row);
     CREATE TABLE IF NOT EXISTS files(file TEXT PRIMARY KEY,size,stamp,state) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,PRIMARY KEY(file,key)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,minute,PRIMARY KEY(file,key)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS memo(file TEXT PRIMARY KEY,stamp,data) WITHOUT ROWID`);
 	const prior = db.prepare("SELECT * FROM files WHERE file=?"),
 		save = db.prepare("INSERT OR REPLACE INTO files VALUES(?,?,?,?)");
@@ -526,15 +582,16 @@ function collect(output, known) {
 	const { app, t3, orca, fallback, signature: ownersKey } = owners(memo);
 	const ompFile = join(home, ".omp/stats.db"),
 		ompStamp = zone + ownersKey + signature(ompFile);
-	memo(
+	const before = skipped;
+	const ompRead = memo(
 		ompFile,
 		() => {
 			omp(db, app);
-			return true;
+			return skipped === before;
 		},
 		ompStamp,
 	);
-	const put = db.prepare(`INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file,key) DO UPDATE SET
+	const put = db.prepare(`INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file,key) DO UPDATE SET
     i=excluded.i,o=excluded.o,r=excluded.r,w=excluded.w WHERE excluded.i+excluded.o+excluded.r+excluded.w>i+o+r+w`);
 	const roots = new Map(),
 		subdirs = {
@@ -568,9 +625,12 @@ function collect(output, known) {
 				if (["CODEX_HOME", "CLAUDE_CONFIG_DIR"].includes(e.name)) config(agent, e.value);
 		});
 	const drop = db.prepare("DELETE FROM events WHERE file=?"),
+		first = db.prepare("SELECT min(minute) m FROM events WHERE file=?"),
 		invalidate = db.prepare("DELETE FROM memo WHERE file='snapshot'");
+	let noted = 0;
 	function parse(file, agent, origin) {
-		const info = stat(file);
+		const start = skipped,
+			info = stat(file);
 		if (!info) return;
 		const key = hash(file),
 			old = prior.get(key),
@@ -590,7 +650,7 @@ function collect(output, known) {
 			if (!append) s = {};
 			s.ino = info.ino;
 			s.prefix = hash(buf);
-		}
+		} else s = {};
 		function emit(id, response, ms, model, provider, tokens, cwd, rank = 0) {
 			if (!name(id) || !name(model) || !Number.isFinite(ms) || !tokens.some(count)) return;
 			const owner = app(id, cwd);
@@ -605,6 +665,7 @@ function collect(output, known) {
 				day(ms),
 				...tokens.map(count),
 				rank,
+				Math.floor(ms / MINUTE),
 			);
 		}
 		db.exec("BEGIN");
@@ -635,9 +696,13 @@ function collect(output, known) {
 							});
 				});
 			else transcript(agent, file, s, info.size, emit);
+			const lost = skipped - start;
+			// The time of a malformed record is unknown: any time since the file began. A copied file is younger than its records.
+			if (lost) s.lost = [Math.min(info.birthtimeMs, (first.get(key).m ?? Infinity) * MINUTE), began];
 			save.run(key, info.size, stamp, JSON.stringify(s));
 			invalidate.run();
 			db.exec("COMMIT");
+			noted += lost;
 		} catch (e) {
 			db.exec("ROLLBACK");
 			throw e;
@@ -664,43 +729,71 @@ function collect(output, known) {
 		for (const a of db
 			.prepare("SELECT * FROM legacy WHERE (agent,id) NOT IN (SELECT agent,id FROM events)")
 			.iterate())
-			put.run("legacy", a.key, a.id, a.agent, a.app, a.model, a.provider, day(a.ts), a.i, a.o, a.r, a.w, 0);
+			put.run(
+				"legacy",
+				...[a.key, a.id, a.agent, a.app, a.model, a.provider, day(a.ts), a.i, a.o, a.r, a.w, 0],
+				Math.floor(a.ts / MINUTE),
+			);
 		db.exec("DROP TABLE legacy; COMMIT");
 	}
 	const stamp = hash(ompStamp + JSON.stringify(fallback)),
 		snapshot = load.get("snapshot");
 	if (snapshot?.stamp !== stamp) {
-		const rows = new Map();
-		const add = (agent, id, owner, [date, model, provider, i, o, r, w]) => {
-			const key = [agent, id, owner, date, model, provider],
-				k = JSON.stringify(key);
-			if (!rows.has(k)) rows.set(k, [...key, 0, 0, 0, 0]);
-			const row = rows.get(k);
-			row[6] += i;
-			row[7] += o;
-			row[8] += r;
-			row[9] += w;
+		const rows = tally(6),
+			minutes = tally(4),
+			oldest = (began - KEEP) / MINUTE;
+		const used = (agent, id, fallback, [minute, tokens, requests]) => {
+			if (minute >= oldest) minutes.add([agent, id, fallback, minute, tokens, requests]);
 		};
-		for (const a of db.prepare("SELECT * FROM omp").iterate())
-			for (const row of JSON.parse(a.rows)) add("omp", a.id, a.app, row);
-		for (const a of db.prepare("SELECT id,app,row FROM copies JOIN omp USING(file)").iterate())
-			add("omp", a.id, a.app, JSON.parse(a.row));
+		for (const a of db.prepare("SELECT * FROM omp").iterate()) {
+			for (const row of JSON.parse(a.rows)) rows.add(["omp", a.id, a.app, ...row]);
+			for (const row of JSON.parse(a.minutes)) used("omp", a.id, 0, row);
+		}
+		for (const a of db.prepare("SELECT id,app,row FROM copies JOIN omp USING(file)").iterate()) {
+			const [minute, ...row] = JSON.parse(a.row);
+			rows.add(["omp", a.id, a.app, ...row]);
+			used("omp", a.id, 0, [minute, row[3] + row[4] + row[5] + row[6], -1]);
+		}
 		// One source class per session and day, one copy per response, even after rotation.
 		for (const a of db
 			.prepare(`WITH sources AS (SELECT *,min(rank) OVER (PARTITION BY agent,id,date) best FROM events)
       SELECT *,max(i+o+r+w) FROM sources WHERE rank=best GROUP BY key`)
 			.iterate()) {
-			const bound = app(a.id);
-			add(a.agent, a.id, bound === "terminal" ? a.app : bound, [a.date, a.model, a.provider, a.i, a.o, a.r, a.w]);
+			const bound = app(a.id),
+				owner = bound === "terminal" ? a.app : bound;
+			rows.add([a.agent, a.id, owner, a.date, a.model, a.provider, a.i, a.o, a.r, a.w]);
+			if (a.minute !== null) used(a.agent, a.id, 0, [a.minute, a.i + a.o + a.r + a.w, 1]);
 		}
-		const body = JSON.stringify([...rows.values()].filter((r) => r[6] + r[7] + r[8] + r[9] > 0).concat(fallback));
+		// T3 records a turn, not its requests: it counts as one.
+		for (const [agent, id, , , , , i, o, r, w, , minute] of fallback)
+			used(agent, id, 1, [minute, i + o + r + w, 1]);
+		const sessions = new Map();
+		for (const [agent, id, fallback, ...minute] of minutes.rows.values()) {
+			if (!minute[2]) continue;
+			const k = JSON.stringify([agent, id, fallback]);
+			if (!sessions.has(k)) sessions.set(k, [agent, id, fallback, []]);
+			sessions.get(k)[3].push(minute);
+		}
+		const body = JSON.stringify([
+			...[...rows.rows.values()].filter((r) => r[6] + r[7] + r[8] + r[9] > 0),
+			...fallback,
+			...sessions.values(),
+		]);
 		store.run("snapshot", stamp, body);
 	}
 	const data = snapshot?.stamp === stamp ? snapshot.data : load.get("snapshot").data,
 		version = hash(data);
 	if (version !== known) for (const row of JSON.parse(data)) output(row);
+	// Usage with a date but no time breaks the hours from that day on. Its log is gone, so only its age repairs that.
+	const undated = db.prepare("SELECT min(date) d FROM events WHERE minute IS NULL AND date>=?").get(day(began - KEEP)).d;
+	const lost = db
+		.prepare("SELECT min(state ->> '$.lost[0]') t FROM files WHERE state ->> '$.lost[1]'>=?")
+		.get(began - KEEP).t;
 	db.close();
-	return version;
+	// The calendar day starts up to 14 hours before its UTC midnight.
+	const breaks = [began, undated ? Date.parse(undated) - 14 * HOUR : began, lost ?? began];
+	const whole = synced && ompRead && skipped - before === noted;
+	return { version, through: whole ? Math.max(0, Math.floor(Math.min(...breaks))) : 0 };
 }
 try {
 	os.setPriority(0, os.constants.priority.PRIORITY_LOW);
@@ -808,16 +901,45 @@ function report(rows, today) {
 	]);
 }
 
+// The rolling hours before `end`, from the same copy of each session as the days. An hour without usage is a zero only
+// when every computer was read through its end; it is left out otherwise.
+function rolling(db, hosts, end) {
+	const start = end - HOURS * HOUR,
+		slots = Array.from({ length: HOURS }, (_, s) => ({ at: start / 1000 + s * 3600, tokens: 0, requests: 0 }));
+	const sessions = db.prepare(`WITH copies AS (SELECT agent,session,device,fallback,sum(tokens) n
+      FROM (SELECT agent,session,device,fallback,tokens FROM claims UNION ALL SELECT agent,session,device,fallback,0 FROM minutes)
+      GROUP BY agent,session,device,fallback),
+      ranked AS (SELECT *,row_number() OVER (PARTITION BY agent,session ORDER BY n=0,fallback,n DESC,device) rank FROM copies)
+      SELECT data FROM minutes JOIN ranked USING(agent,session,device,fallback) WHERE rank=1`);
+	for (const { data } of sessions.iterate())
+		for (const [minute, tokens, requests] of JSON.parse(data)) {
+			const slot = slots[Math.floor((minute * MINUTE - start) / HOUR)];
+			if (!slot) continue;
+			slot.tokens += tokens;
+			slot.requests += requests;
+		}
+	const through = db.prepare("SELECT through FROM coverage WHERE id=?");
+	const computers = hosts.map(({ host, name }) => ({
+		name,
+		through: Math.floor((through.get(host)?.through ?? 0) / 1000),
+	}));
+	const whole = Math.min(...computers.map((c) => c.through));
+	return { end, hours: slots.filter((s) => s.requests || s.at + 3600 <= whole), computers };
+}
+
 // Replace a device atomically. Native logs on any device outrank app fallbacks.
-function refresh(dir, hosts) {
+function refresh(dir, hosts, end) {
 	const db = new Database(join(dir, "machines.db"));
 	db.exec(`PRAGMA busy_timeout=10000;
     CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name,updated,state,error);
     CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY,version);
     CREATE TABLE IF NOT EXISTS claims(device,agent,session,app,date,model,provider,tokens,fallback);
+    CREATE TABLE IF NOT EXISTS minutes(device,agent,session,fallback,data);
+    CREATE TABLE IF NOT EXISTS coverage(id TEXT PRIMARY KEY,through);
     CREATE INDEX IF NOT EXISTS sessions ON claims(agent,session,device,fallback);
     CREATE TABLE IF NOT EXISTS summary(day,body)`);
-	const put = db.prepare("INSERT INTO claims VALUES(?,?,?,?,?,?,?,?,?)");
+	const put = db.prepare("INSERT INTO claims VALUES(?,?,?,?,?,?,?,?,?)"),
+		putMinutes = db.prepare("INSERT INTO minutes VALUES(?,?,?,?,?)");
 	const ssh = [
 		"-T",
 		"-oBatchMode=yes",
@@ -835,8 +957,8 @@ function refresh(dir, hosts) {
 		try {
 			const known = db.prepare("SELECT version FROM versions WHERE id=?").get(host)?.version || "",
 				rows = [];
-			let version;
-			if (local) version = collect((row) => rows.push(row), known);
+			let version, through;
+			if (local) ({ version, through } = collect((row) => rows.push(row), known));
 			else {
 				const probe = run("ssh", [...ssh, host, "echo %OS%"], { encoding: "utf8", timeout: 12000 });
 				if (probe.status !== 0) {
@@ -852,7 +974,7 @@ function refresh(dir, hosts) {
 					timeout: 600000,
 					maxBuffer: 67108864,
 				});
-				version = result.stdout?.match(/end ([a-f0-9]{32})\r?\n$/)?.[1];
+				[, version, through] = result.stdout?.match(/end ([a-f0-9]{32}) (\d+)\r?\n$/) || [];
 				if (result.status !== 0 || !version)
 					throw Error(result.stderr?.trim().slice(-300) || result.error?.message || "It ended early");
 				for (const line of result.stdout.split("\n")) if (line.startsWith("[")) rows.push(JSON.parse(line));
@@ -860,7 +982,13 @@ function refresh(dir, hosts) {
 			db.exec("BEGIN");
 			if (version !== known) {
 				db.prepare("DELETE FROM claims WHERE device=?").run(host);
-				for (const [agent, id, app, date, model, provider, i, o, r, w, fallback = 0] of rows) {
+				db.prepare("DELETE FROM minutes WHERE device=?").run(host);
+				for (const row of rows) {
+					if (Array.isArray(row[3])) {
+						putMinutes.run(host, row[0], row[1], row[2], JSON.stringify(row[3]));
+						continue;
+					}
+					const [agent, id, app, date, model, provider, i, o, r, w, fallback = 0] = row;
 					if (!name(agent) || !name(id) || !name(app) || !name(model) || !/^\d{4}-\d\d-\d\d$/.test(date))
 						throw Error();
 					put.run(
@@ -878,6 +1006,8 @@ function refresh(dir, hosts) {
 				db.prepare("INSERT OR REPLACE INTO versions VALUES(?,?)").run(host, version);
 				db.exec("DELETE FROM summary");
 			}
+			// An unreadable source leaves the coverage where the last whole read put it.
+			if (Number(through)) db.prepare("INSERT OR REPLACE INTO coverage VALUES(?,?)").run(host, Number(through));
 			db.prepare("INSERT OR REPLACE INTO devices VALUES(?,?,?,'ok','')").run(host, label, Date.now());
 			db.exec("COMMIT");
 		} catch (e) {
@@ -917,6 +1047,7 @@ function refresh(dir, hosts) {
 		db.exec("DELETE FROM summary");
 		db.prepare("INSERT INTO summary VALUES(?,?)").run(today, body);
 	}
+	process.stdout.write(`hours\t${JSON.stringify(rolling(db, hosts, end))}\n`);
 	for (const [days, r] of JSON.parse(body)) {
 		r.updated = updated;
 		r.usage.devices = devices
@@ -932,13 +1063,16 @@ const lock = new Database(join(cacheDir, "lock.db"));
 lock.exec("PRAGMA busy_timeout=600000; BEGIN EXCLUSIVE");
 try {
 	if (process.argv[2] === "--refresh") {
-		const { hosts = [] } = JSON.parse(fs.readFileSync(0, "utf8"));
+		const { hosts = [], end = Math.floor(Date.now() / MINUTE) * MINUTE } = JSON.parse(fs.readFileSync(0, "utf8"));
 		if (!hosts.some((h) => h.local)) hosts.unshift({ host: "local", name: "Spark", local: true });
-		refresh(process.argv[3], hosts);
-	} else
-		process.stdout.write(
-			`end ${collect((row) => process.stdout.write(`${JSON.stringify(row)}\n`), env.TOKEN_USAGE_KNOWN)}\n`,
+		refresh(process.argv[3], hosts, end);
+	} else {
+		const { version, through } = collect(
+			(row) => process.stdout.write(`${JSON.stringify(row)}\n`),
+			env.TOKEN_USAGE_KNOWN,
 		);
+		process.stdout.write(`end ${version} ${through}\n`);
+	}
 	if (skipped) console.error(`Skipped ${skipped} malformed usage records or files`);
 } finally {
 	lock.close();

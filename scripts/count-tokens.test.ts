@@ -19,20 +19,30 @@ function fixture(t: TestContext) {
 	function append(p: string, ...rows: object[]) {
 		appendFileSync(file(p), rows.map((r) => `${JSON.stringify(r)}\n`).join(""));
 	}
-	function run(hosts: object[] = [], days = 0, zone = "America/New_York") {
+	const command = (name: string, body: string) =>
+		writeFileSync(file(name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+	// The fixtures write OMP's index themselves, so there is nothing to sync.
+	command("omp", "exit 0");
+	function line(period: number | "hours", input: object, zone = "America/New_York") {
 		const result = execFileSync(process.execPath, [script, "--refresh", home], {
 			encoding: "utf8",
-			input: JSON.stringify({ hosts }),
+			input: JSON.stringify(input),
 			env: { HOME: home, PATH: `${home}:${process.env.PATH}`, TOKEN_USAGE_ZONE: zone },
 		});
 		return JSON.parse(
 			result
 				.split("\n")
-				.find((l) => l.startsWith(`${days}\t`))!
+				.find((l) => l.startsWith(`${period}\t`))!
 				.split("\t")[1]!,
 		);
 	}
-	return { home, file, append, run };
+	const run = (hosts: object[] = [], days = 0, zone?: string) => line(days, { hosts }, zone);
+	const rolling = (end: number, hosts: object[] = []): Rolling => line("hours", { hosts, end });
+	return { file, append, command, run, rolling };
+}
+interface Rolling {
+	hours: { at: number; tokens: number; requests: number }[];
+	computers: { name: string; through: number }[];
 }
 const timestamp = "2026-04-06T02:00:00Z";
 const claude = (id: string, o = 5) => ({
@@ -116,7 +126,7 @@ test("Grok counts a completed turn by model, not both inclusive input and cache"
 });
 
 test("Native logs replace app fallback across computers, retaining offline usage until reconnect", (t) => {
-	const { file, run } = fixture(t);
+	const { file, command, run } = fixture(t);
 	const db = new DatabaseSync(file(".t3/userdata/statev2.sqlite"));
 	db.exec(`CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,payload_json);
     CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id,payload_json);
@@ -126,19 +136,19 @@ test("Native logs replace app fallback across computers, retaining offline usage
 	db.close();
 	assert.equal(run().totals.tokens, 170);
 	const hosts = [{ host: "pc", name: "PC" }];
-	const ssh = (script: string) => writeFileSync(file("ssh"), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
 	const transport = (n: number) =>
-		ssh(
-			`case "$*" in *%OS%*) echo Windows_NT;; *) cat >/dev/null; echo '["codex","s","terminal","2026-04-05","gpt-5.6-sol","openai",${n},10,5,0]'; echo end ${String(n).padStart(32, "0")};; esac`,
+		command(
+			"ssh",
+			`case "$*" in *%OS%*) echo Windows_NT;; *) cat >/dev/null; echo '["codex","s","terminal","2026-04-05","gpt-5.6-sol","openai",${n},10,5,0]'; echo end ${String(n).padStart(32, "0")} 0;; esac`,
 		);
 	transport(200);
 	assert.equal(run(hosts).usage.apps.find((a) => a.id === "t3")!.tokens, 215);
-	ssh("exit 1");
+	command("ssh", "exit 1");
 	const offline = run(hosts);
 	assert.equal(offline.usage.devices.find((d) => d.id === "pc")!.state, "offline");
 	assert.equal(offline.totals.tokens, 215);
 	// A server without agents answers, and fails to start the collector.
-	ssh(`case "$*" in *%OS%*) echo %OS%;; *) cat >/dev/null; exit 127;; esac`);
+	command("ssh", `case "$*" in *%OS%*) echo %OS%;; *) cat >/dev/null; exit 127;; esac`);
 	const bare = run([...hosts, { host: "server", name: "Server" }]);
 	assert.equal(
 		bare.usage.devices.some((d) => d.id === "server"),
@@ -330,7 +340,146 @@ test("Pre-existing 4-column omp cache migrates cleanly and retains pruned legacy
 	append(".claude/projects/x/s.jsonl", claude("a"));
 	assert.equal(run().totals.tokens, 185);
 	const migrated = new DatabaseSync(file(".cache/token-usage/usage.db"));
-	assert.equal(migrated.prepare("PRAGMA table_info(omp)").all().length, 5);
+	assert.equal(migrated.prepare("PRAGMA table_info(omp)").all().length, 6);
 	assert.equal(migrated.prepare("SELECT 1 FROM sqlite_master WHERE name='legacy'").get(), undefined);
 	migrated.close();
+});
+
+const hour = 3600000;
+const minuteNow = () => Math.floor(Date.now() / 60000) * 60000;
+const at = (id: string, ms: number) => ({ ...claude(id), timestamp: new Date(ms).toISOString() });
+const used = (r: Rolling) => r.hours.filter((h) => h.requests);
+test("Rolling hours count cache once, split at exact edges, and give quiet hours of a read computer as zeros", (t) => {
+	const { append, file, rolling } = fixture(t);
+	const end = minuteNow(),
+		start = end - 720 * hour;
+	append(
+		".claude/projects/x/s.jsonl",
+		...[start - 1, start, end - hour - 1, end - hour, end - 1, end].map((ms, i) => at(`r${i}`, ms)),
+	);
+	const db = new DatabaseSync(file(".omp/stats.db"));
+	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4);
+    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4);
+    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','unmetered',${end - 5 * hour},'gpt-5.6','openai',0,0,0,0);`);
+	db.close();
+	const r = rolling(end);
+	assert.deepEqual(
+		r.hours.map((h) => h.at),
+		Array.from({ length: 720 }, (_, s) => start / 1000 + s * 3600),
+	);
+	assert.deepEqual(used(r), [
+		{ at: start / 1000, tokens: 65, requests: 1 },
+		{ at: end / 1000 - 5 * 3600, tokens: 10, requests: 2 },
+		{ at: end / 1000 - 2 * 3600, tokens: 65, requests: 1 },
+		{ at: end / 1000 - 3600, tokens: 130, requests: 2 },
+	]);
+	assert.deepEqual(r.hours[1], { at: start / 1000 + 3600, tokens: 0, requests: 0 });
+	assert.ok(r.computers[0]!.through >= end / 1000);
+});
+test("Hours of a disconnected computer are lower bounds without zeros until its history is read", (t) => {
+	const { append, command, rolling } = fixture(t);
+	const end = minuteNow(),
+		hosts = [{ host: "pc", name: "PC" }];
+	const slot = (n: number) => end / 1000 - n * 3600;
+	// Minutes of the PC, 30 minutes into the slots that begin 10 and 700 hours before the end.
+	const minutes = [10, 700].map((n) => [(end - n * hour) / 60000 + 30, 7, 1]);
+	const transport = (through: number) =>
+		command(
+			"ssh",
+			`case "$*" in *%OS%*) echo Windows_NT;; *) cat >/dev/null; echo '${JSON.stringify(["omp", "pc-s", 0, minutes])}'; echo end ${"1".padStart(32, "0")} ${through};; esac`,
+		);
+	append(".claude/projects/x/s.jsonl", at("a", end - 10 * hour), at("b", end - hour));
+	command("ssh", "exit 1");
+	const never = rolling(end, hosts);
+	assert.deepEqual(never.hours, [
+		{ at: slot(10), tokens: 65, requests: 1 },
+		{ at: slot(1), tokens: 65, requests: 1 },
+	]);
+	assert.deepEqual(never.computers[1], { name: "PC", through: 0 });
+
+	// An unreadable source on the PC adds what was counted and verifies nothing.
+	transport(0);
+	const unreadable = rolling(end, hosts);
+	assert.deepEqual(
+		unreadable.hours.map((h) => [h.at, h.tokens]),
+		[
+			[slot(700), 7],
+			[slot(10), 72],
+			[slot(1), 65],
+		],
+	);
+	assert.equal(unreadable.computers[1]!.through, 0);
+
+	// Read through the end of the slot that begins 6 hours before the end, inclusive.
+	transport(end - 5 * hour);
+	const read = rolling(end, hosts);
+	assert.equal(read.hours.length, 716);
+	assert.deepEqual(read.hours.slice(-2), [
+		{ at: slot(6), tokens: 0, requests: 0 },
+		{ at: slot(1), tokens: 65, requests: 1 },
+	]);
+	// Neither a failed connection nor an unreadable source moves the coverage.
+	for (const fail of [() => command("ssh", "exit 1"), () => transport(0)]) {
+		fail();
+		const kept = rolling(end, hosts);
+		assert.deepEqual(kept.hours, read.hours);
+		assert.equal(kept.computers[1]!.through, slot(5));
+	}
+
+	transport(end);
+	const whole = rolling(end, hosts);
+	assert.equal(whole.hours.length, 720);
+	assert.deepEqual(
+		used(whole).map((h) => [h.at, h.tokens, h.requests]),
+		[
+			[slot(700), 7, 1],
+			[slot(10), 72, 2],
+			[slot(1), 65, 1],
+		],
+	);
+});
+test("Coverage stops before a record whose time is unknown, and a failed OMP sync verifies nothing", (t) => {
+	const { append, command, file, rolling } = fixture(t);
+	const end = minuteNow();
+	const p = ".claude/projects/x/s.jsonl";
+	append(p, at("a", end - 3 * hour));
+	appendFileSync(file(p), '{"usage":\n');
+	const damaged = rolling(end);
+	assert.equal(damaged.computers[0]!.through, end / 1000 - 3 * 3600);
+	assert.deepEqual(damaged.hours.slice(-2), [
+		{ at: end / 1000 - 4 * 3600, tokens: 0, requests: 0 },
+		{ at: end / 1000 - 3 * 3600, tokens: 65, requests: 1 },
+	]);
+	// The damage stays known when the log grows, until it is repaired.
+	append(p, at("b", end - 2 * hour));
+	assert.equal(rolling(end).computers[0]!.through, end / 1000 - 3 * 3600);
+	writeFileSync(file(p), "");
+	append(p, at("a", end - 3 * hour), at("b", end - 2 * hour));
+	const repaired = rolling(end);
+	assert.equal(repaired.hours.length, 720);
+
+	writeFileSync(file(".omp/config.yml"), "");
+	command("omp", "exit 1");
+	assert.equal(rolling(end).computers[0]!.through, repaired.computers[0]!.through);
+});
+test("A cache without minutes is counted again; usage whose log is gone keeps its day and breaks the coverage there", (t) => {
+	const { file, append, run, rolling } = fixture(t);
+	const end = minuteNow(),
+		date = new Date(end - 48 * hour).toISOString().slice(0, 10);
+	const db = new DatabaseSync(file(".cache/token-usage/usage.db"));
+	db.exec(`
+		CREATE TABLE omp(file TEXT PRIMARY KEY,stamp,id,app,rows) WITHOUT ROWID;
+		CREATE TABLE copies(file,row);
+		CREATE TABLE files(file TEXT PRIMARY KEY,size,stamp,state) WITHOUT ROWID;
+		CREATE TABLE events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,PRIMARY KEY(file,key)) WITHOUT ROWID;
+		CREATE TABLE memo(file TEXT PRIMARY KEY,stamp,data) WITHOUT ROWID;
+		INSERT INTO events VALUES('gone','k','gone-s','claude','terminal','claude-opus-5-6','anthropic','${date}',100,20,0,0,0);
+	`);
+	db.close();
+	append(".claude/projects/x/s.jsonl", at("a", end - hour));
+	assert.equal(run().totals.tokens, 185);
+	const r = rolling(end);
+	assert.deepEqual(used(r), [{ at: end / 1000 - 3600, tokens: 65, requests: 1 }]);
+	assert.equal(r.computers[0]!.through, Date.parse(date) / 1000 - 14 * 3600);
 });

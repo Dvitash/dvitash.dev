@@ -1,25 +1,24 @@
 #!/usr/bin/env node
-// Builds the homepage token usage snapshot from count-tokens.cjs plus what it lacks:
+// Builds the token usage snapshot of the homepage and of Valve's /home feed from count-tokens.cjs plus what it lacks:
 //
-//   all-agents: daily token totals across every coding agent and computer. count-tokens.cjs writes them to
-//               ~/.local/share/token-usage/reports.tsv, before this reads them; TOKEN_USAGE_REPORTS names an existing file to
-//               read instead.
-//   omp:        daily request/cost estimates and UTC hourly buckets (local ~/.omp/stats.db, plus the
-//               Windows hosts that count-tokens.cjs could reach).
+//   all-agents: daily token totals across every coding agent and computer, and the rolling hours that end at
+//               `generatedAt`. count-tokens.cjs writes them to ~/.local/share/token-usage/reports.tsv, before this reads
+//               them; TOKEN_USAGE_REPORTS names an existing file to read instead.
+//   omp:        daily request/cost estimates (local ~/.omp/stats.db, plus the Windows hosts that count-tokens.cjs could
+//               reach).
 //
-// Each source keeps its last good days and hours, so an offline PC or a restarting server loses nothing.
+// Each source keeps its last good days, so an offline PC or a restarting server loses nothing. The hours are only ever
+// those of this run: without them the snapshot has no `tokenHours`.
 import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 const WINDOW_DAYS = 31;
 const KEEP_DAYS = 90;
-const WINDOW_HOURS = 25;
-const KEEP_HOURS = 48;
 const REPORT_FRESH_MS = 30 * 60_000;
 const OUT = process.env.TOKEN_SNAPSHOT_PATH ?? join(homedir(), ".local/state/dvitash-web/token-usage.json");
 const REPORTS =
@@ -28,20 +27,13 @@ const OMP_DB = process.env.OMP_STATS_DB ?? join(homedir(), ".omp/stats.db");
 const WINDOWS_HOSTS = (process.env.TOKEN_USAGE_WINDOWS_HOSTS ?? "daniel-pc,legion").split(",").filter(Boolean);
 
 const dayKey = (ms) => new Date(ms).toISOString().slice(0, 10);
-const hourKey = (ms) => `${new Date(ms).toISOString().slice(0, 13)}:00:00Z`;
-const now = Date.now();
+// Usage is counted per minute, so a whole minute keeps the edges of the rolling hours exact.
+const now = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS;
 const since = dayKey(now - (WINDOW_DAYS - 1) * DAY_MS);
-const currentHourMs = Math.floor(now / HOUR_MS) * HOUR_MS;
-const sinceHourMs = currentHourMs - (WINDOW_HOURS - 1) * HOUR_MS;
-const sinceHour = hourKey(sinceHourMs);
-const oldestHour = hourKey(currentHourMs - (KEEP_HOURS - 1) * HOUR_MS);
 
 const OMP_SQL = `select date(timestamp / 1000, 'unixepoch', 'localtime') as day, count(*) as requests,
   sum(total_tokens) as tokens, sum(cost_total) as cost
   from messages where timestamp >= ${Date.parse(since) - DAY_MS} group by 1`;
-const OMP_HOUR_SQL = `select strftime('%Y-%m-%dT%H:00:00Z', timestamp / 1000, 'unixepoch') as hour, count(*) as requests,
-  sum(total_tokens) as tokens, sum(cost_total) as cost
-  from messages where timestamp >= ${sinceHourMs} group by 1`;
 
 function ompDays(rows) {
   return Object.fromEntries(
@@ -61,7 +53,7 @@ function countTokens() {
     process.execPath,
     [join(import.meta.dirname, "count-tokens.cjs"), "--refresh", dirname(REPORTS)],
     {
-      input: JSON.stringify({ hosts: WINDOWS_HOSTS.map((host) => ({ host, name: host })) }),
+      input: JSON.stringify({ hosts: WINDOWS_HOSTS.map((host) => ({ host, name: host })), end: now }),
       stdio: ["pipe", "pipe", "inherit"],
       maxBuffer: 16 << 20,
     },
@@ -74,12 +66,14 @@ function countTokens() {
 function readReport(reportsPath, oldestDay) {
   const text = readFileSync(reportsPath, "utf8");
   let report = null;
+  let rolling = null;
   for (const line of text.split("\n")) {
     if (!line) continue;
     const tab = line.indexOf("\t");
     if (tab === -1) continue;
     const period = line.slice(0, tab);
     const parsed = JSON.parse(line.slice(tab + 1));
+    if (period === "hours") rolling = parsed;
     if (!Array.isArray(parsed?.days) || typeof parsed?.today !== "string") continue;
     report = parsed;
     if (period === "0") break;
@@ -102,27 +96,14 @@ function readReport(reportsPath, oldestDay) {
     today: report.today,
     days,
     devices,
+    rolling,
   };
-}
-
-function ompHours(rows) {
-  return Object.fromEntries(
-    rows
-      .filter(({ hour }) => typeof hour === "string" && hour >= sinceHour)
-      .map(({ hour, tokens, requests, cost }) => [
-        hour,
-        { tokens: Number(tokens) || 0, requests: Number(requests) || 0, cost: Number(cost) || 0 },
-      ]),
-  );
 }
 
 async function localOmp() {
   const db = new DatabaseSync(OMP_DB, { readOnly: true, timeout: 10_000 });
   try {
-    return {
-      days: ompDays(db.prepare(OMP_SQL).all()),
-      hours: ompHours(db.prepare(OMP_HOUR_SQL).all()),
-    };
+    return ompDays(db.prepare(OMP_SQL).all());
   } finally {
     db.close();
   }
@@ -148,15 +129,11 @@ function powershell(host, script) {
 }
 
 async function windowsOmp(host) {
-  // `omp stats --json` syncs new sessions into stats.db but only reports the last day, so query the database.
+  // count-tokens.cjs has just synced the sessions into stats.db.
   const js = `const { DatabaseSync } = require("node:sqlite");
 const db = new DatabaseSync(require("node:os").homedir() + "/.omp/stats.db", { readOnly: true });
-console.log(JSON.stringify({
-  days: db.prepare(${JSON.stringify(OMP_SQL)}).all(),
-  hours: db.prepare(${JSON.stringify(OMP_HOUR_SQL)}).all(),
-}));`;
-  const result = JSON.parse(await powershell(host, `omp stats --json | Out-Null\n@'\n${js}\n'@ | node -`));
-  return { days: ompDays(result.days), hours: ompHours(result.hours) };
+console.log(JSON.stringify(db.prepare(${JSON.stringify(OMP_SQL)}).all()));`;
+  return ompDays(JSON.parse(await powershell(host, `@'\n${js}\n'@ | node -`)));
 }
 
 let previous = {};
@@ -189,16 +166,7 @@ const freshDevices =
 
 const collectors = { "local/omp": localOmp };
 for (const host of WINDOWS_HOSTS) {
-  if (freshDevices?.get(host)?.state === "offline") {
-    const key = `${host}/omp`;
-    if (sources[key]?.hours) {
-      sources[key] = {
-        ...sources[key],
-        hours: Object.fromEntries(Object.entries(sources[key].hours).filter(([hour]) => hour >= oldestHour)),
-      };
-    }
-    continue;
-  }
+  if (freshDevices?.get(host)?.state === "offline") continue;
   collectors[`${host}/omp`] = () => windowsOmp(host);
 }
 
@@ -208,18 +176,9 @@ await Promise.all(
     try {
       const fresh = await collect();
       const olderDays = Object.entries(previous[name]?.days ?? {}).filter(([day]) => day < since && day >= oldest);
-      const prevHours = previous[name]?.hours;
-      let hours;
-      if (fresh.hours) {
-        const olderHours = Object.entries(prevHours ?? {}).filter(([hour]) => hour < sinceHour && hour >= oldestHour);
-        hours = { ...Object.fromEntries(olderHours), ...fresh.hours };
-      } else if (prevHours) {
-        hours = Object.fromEntries(Object.entries(prevHours).filter(([hour]) => hour >= oldestHour));
-      }
       sources[name] = {
         updatedAt: new Date(now).toISOString(),
-        days: { ...Object.fromEntries(olderDays), ...fresh.days },
-        ...(hours ? { hours } : {}),
+        days: { ...Object.fromEntries(olderDays), ...fresh },
       };
     } catch (error) {
       if (name.startsWith("local/")) localFailed = true;
@@ -230,18 +189,10 @@ await Promise.all(
 );
 
 const merged = {};
-const mergedHours = {};
-for (const [name, { days, hours }] of Object.entries(sources)) {
+for (const [name, { days }] of Object.entries(sources)) {
   if (name === "all-agents") continue;
   for (const [day, usage] of Object.entries(days ?? {})) {
     const total = (merged[day] ??= { timestamp: Date.parse(day), tokens: 0, requests: 0, cost: 0 });
-    total.tokens += usage.tokens;
-    total.requests += usage.requests;
-    total.cost += usage.cost;
-  }
-  for (const [hour, usage] of Object.entries(hours ?? {})) {
-    if (hour < oldestHour) continue;
-    const total = (mergedHours[hour] ??= { timestamp: Date.parse(hour), tokens: 0, requests: 0, cost: 0 });
     total.tokens += usage.tokens;
     total.requests += usage.requests;
     total.cost += usage.cost;
@@ -266,7 +217,7 @@ if (allAgents?.days) {
 if (!sources["all-agents"] && !sources["local/omp"]) process.exit(1);
 
 const timeSeries = Object.values(merged).sort((a, b) => a.timestamp - b.timestamp);
-const hourlySeries = Object.values(mergedHours).sort((a, b) => a.timestamp - b.timestamp);
+const rolling = counted?.rolling?.end === now ? counted.rolling : null;
 mkdirSync(dirname(OUT), { recursive: true });
 writeFileSync(
   `${OUT}.tmp`,
@@ -275,7 +226,7 @@ writeFileSync(
       generatedAt: new Date(now).toISOString(),
       ...(allAgents?.today ? { today: allAgents.today } : {}),
       timeSeries,
-      hourlySeries,
+      ...(rolling ? { tokenHours: rolling.hours, tokenComputers: rolling.computers } : {}),
       sources,
     },
     null,

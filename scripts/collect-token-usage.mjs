@@ -1,50 +1,33 @@
 #!/usr/bin/env node
-// Builds the token usage snapshot of the homepage and of Valve's /home feed from count-tokens.cjs plus what it lacks:
+// Builds the token usage snapshot of the homepage and of Valve's /home feed from what count-tokens.cjs counts:
 //
-//   all-agents: daily token totals across every coding agent and computer, and the rolling hours that end at
-//               `generatedAt`. count-tokens.cjs writes them to ~/.local/share/token-usage/reports.tsv, before this reads
-//               them; TOKEN_USAGE_REPORTS names an existing file to read instead.
-//   omp:        daily request/cost estimates (local ~/.omp/stats.db, plus the Windows hosts that count-tokens.cjs could
-//               reach).
+//   all-agents:     daily token totals across every coding agent and computer, and the rolling hours that end at
+//                   `generatedAt`.
+//   <computer>/omp: daily OMP requests and cost of each computer.
+//
+// count-tokens.cjs writes both to ~/.local/share/token-usage/reports.tsv before this reads them; TOKEN_USAGE_REPORTS
+// names an existing file to read instead.
 //
 // Each source keeps its last good days, so an offline PC or a restarting server loses nothing. The hours are only ever
 // those of this run: without them the snapshot has no `tokenHours`, `tokenComputers`, `tokenHistory` or `tokenRecent`.
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 const WINDOW_DAYS = 31;
 const KEEP_DAYS = 90;
-const REPORT_FRESH_MS = 30 * 60_000;
 const OUT = process.env.TOKEN_SNAPSHOT_PATH ?? join(homedir(), ".local/state/dvitash-web/token-usage.json");
 const REPORTS =
   process.env.TOKEN_USAGE_REPORTS ?? join(homedir(), ".local/share/token-usage/reports.tsv");
-const OMP_DB = process.env.OMP_STATS_DB ?? join(homedir(), ".omp/stats.db");
 const WINDOWS_HOSTS = (process.env.TOKEN_USAGE_WINDOWS_HOSTS ?? "daniel-pc,legion").split(",").filter(Boolean);
 
 const dayKey = (ms) => new Date(ms).toISOString().slice(0, 10);
 // Usage is counted per minute, so a whole minute keeps the edges of the rolling hours exact.
 const now = Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS;
 const since = dayKey(now - (WINDOW_DAYS - 1) * DAY_MS);
-
-const OMP_SQL = `select date(timestamp / 1000, 'unixepoch', 'localtime') as day, count(*) as requests,
-  sum(total_tokens) as tokens, sum(cost_total) as cost
-  from messages where timestamp >= ${Date.parse(since) - DAY_MS} group by 1`;
-
-function ompDays(rows) {
-  return Object.fromEntries(
-    rows
-      .filter(({ day }) => typeof day === "string" && day >= since)
-      .map(({ day, tokens, requests, cost }) => [
-        day,
-        { tokens: Number(tokens) || 0, requests: Number(requests) || 0, cost: Number(cost) || 0 },
-      ]),
-  );
-}
 
 /** Runs the counter and replaces the reports only when it succeeds. */
 function countTokens() {
@@ -67,6 +50,7 @@ function readReport(reportsPath, oldestDay) {
   const text = readFileSync(reportsPath, "utf8");
   let report = null;
   let rolling = null;
+  let omp = {};
   for (const line of text.split("\n")) {
     if (!line) continue;
     const tab = line.indexOf("\t");
@@ -74,6 +58,7 @@ function readReport(reportsPath, oldestDay) {
     const period = line.slice(0, tab);
     const parsed = JSON.parse(line.slice(tab + 1));
     if (period === "hours") rolling = parsed;
+    if (period === "omp") omp = parsed;
     if (!Array.isArray(parsed?.days) || typeof parsed?.today !== "string") continue;
     report = parsed;
     if (period === "0") break;
@@ -96,44 +81,9 @@ function readReport(reportsPath, oldestDay) {
     today: report.today,
     days,
     devices,
+    omp,
     rolling,
   };
-}
-
-async function localOmp() {
-  const db = new DatabaseSync(OMP_DB, { readOnly: true, timeout: 10_000 });
-  try {
-    return ompDays(db.prepare(OMP_SQL).all());
-  } finally {
-    db.close();
-  }
-}
-
-function powershell(host, script) {
-  const encoded = Buffer.from(`$ProgressPreference="SilentlyContinue"\n${script}`, "utf16le").toString("base64");
-  return new Promise((resolve, reject) => {
-    execFile(
-      "ssh",
-      ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, `powershell -NoProfile -EncodedCommand ${encoded}`],
-      { timeout: 90_000, maxBuffer: 64 << 20 },
-      (error, stdout, stderr) => {
-        if (error) {
-          error.stderr = stderr;
-          reject(error);
-        } else {
-          resolve(stdout);
-        }
-      },
-    );
-  });
-}
-
-async function windowsOmp(host) {
-  // count-tokens.cjs has just synced the sessions into stats.db.
-  const js = `const { DatabaseSync } = require("node:sqlite");
-const db = new DatabaseSync(require("node:os").homedir() + "/.omp/stats.db", { readOnly: true });
-console.log(JSON.stringify(db.prepare(${JSON.stringify(OMP_SQL)}).all()));`;
-  return ompDays(JSON.parse(await powershell(host, `@'\n${js}\n'@ | node -`)));
 }
 
 let previous = {};
@@ -156,65 +106,42 @@ try {
     today: counted.today,
     days: counted.days,
   };
+  // A computer the counter has no requests for yet, or an offline PC, keeps what it had.
+  for (const [id, days] of Object.entries(counted.omp)) {
+    const name = `${id}/omp`;
+    const olderDays = Object.entries(previous[name]?.days ?? {}).filter(([day]) => day < since && day >= oldest);
+    const fresh = Object.entries(days)
+      .filter(([day]) => day >= since)
+      .map(([day, [requests, cost]]) => [day, { requests, cost }]);
+    sources[name] = {
+      updatedAt: new Date(counted.devices.get(id)?.updated || now).toISOString(),
+      days: Object.fromEntries([...olderDays, ...fresh]),
+    };
+  }
+  if (counted.devices.get("local")?.state === "error") process.exitCode = 1;
 } catch (error) {
   const reason = String(error.stderr || error.message).trim().split("\n")[0];
   console.error(`all-agents: ${reason}; keeping data from ${previous["all-agents"]?.updatedAt ?? "never"}`);
+  process.exitCode = 1;
 }
 
-const freshDevices =
-  counted && counted.updated > 0 && now - counted.updated <= REPORT_FRESH_MS ? counted.devices : null;
+// The counter never ran: leave the site on its fallback instead of publishing a partial chart.
+const allAgents = sources["all-agents"];
+if (!allAgents) process.exit(1);
 
-const collectors = { "local/omp": localOmp };
-for (const host of WINDOWS_HOSTS) {
-  if (freshDevices?.get(host)?.state === "offline") continue;
-  collectors[`${host}/omp`] = () => windowsOmp(host);
-}
-
-let localFailed = false;
-await Promise.all(
-  Object.entries(collectors).map(async ([name, collect]) => {
-    try {
-      const fresh = await collect();
-      const olderDays = Object.entries(previous[name]?.days ?? {}).filter(([day]) => day < since && day >= oldest);
-      sources[name] = {
-        updatedAt: new Date(now).toISOString(),
-        days: { ...Object.fromEntries(olderDays), ...fresh },
-      };
-    } catch (error) {
-      if (name.startsWith("local/")) localFailed = true;
-      const reason = String(error.stderr || error.message).trim().split("\n")[0];
-      console.error(`${name}: ${reason}; keeping data from ${previous[name]?.updatedAt ?? "never"}`);
-    }
-  }),
-);
-
+// Tokens come from the counter alone, requests and cost from each computer's OMP.
 const merged = {};
 for (const [name, { days }] of Object.entries(sources)) {
-  if (name === "all-agents") continue;
   for (const [day, usage] of Object.entries(days ?? {})) {
-    const total = (merged[day] ??= { timestamp: Date.parse(day), tokens: 0, requests: 0, cost: 0 });
-    total.tokens += usage.tokens;
-    total.requests += usage.requests;
-    total.cost += usage.cost;
-  }
-}
-
-const allAgents = sources["all-agents"];
-if (allAgents?.days) {
-  for (const [day, usage] of Object.entries(allAgents.days)) {
     if (day < oldest) continue;
     const total = (merged[day] ??= { timestamp: Date.parse(day), tokens: 0, requests: 0, cost: 0 });
-    total.tokens = Number(usage.tokens) || 0;
-  }
-  for (const [day, total] of Object.entries(merged)) {
-    if ((!allAgents.since || day >= allAgents.since) && (!allAgents.today || day <= allAgents.today) && !Object.hasOwn(allAgents.days, day)) {
-      total.tokens = 0;
+    if (name === "all-agents") total.tokens = Number(usage.tokens) || 0;
+    else {
+      total.requests += usage.requests;
+      total.cost += usage.cost;
     }
   }
 }
-
-// First run with both the counter and local omp down: leave the site on its fallback instead of publishing a partial chart.
-if (!sources["all-agents"] && !sources["local/omp"]) process.exit(1);
 
 const timeSeries = Object.values(merged).sort((a, b) => a.timestamp - b.timestamp);
 const rolling = counted?.rolling?.end === now ? counted.rolling : null;
@@ -224,7 +151,7 @@ writeFileSync(
   JSON.stringify(
     {
       generatedAt: new Date(now).toISOString(),
-      ...(allAgents?.today ? { today: allAgents.today } : {}),
+      ...(allAgents.today ? { today: allAgents.today } : {}),
       timeSeries,
       ...(rolling
         ? {
@@ -241,4 +168,3 @@ writeFileSync(
   ),
 );
 renameSync(`${OUT}.tmp`, OUT);
-if (localFailed) process.exitCode = 1;

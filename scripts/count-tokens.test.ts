@@ -23,7 +23,7 @@ function fixture(t: TestContext) {
 		writeFileSync(file(name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
 	// The fixtures write OMP's index themselves, so there is nothing to sync.
 	command("omp", "exit 0");
-	function line(period: number | "hours", input: object, zone = "America/New_York") {
+	function line(period: number | "hours" | "omp", input: object, zone = "America/New_York") {
 		const result = execFileSync(process.execPath, [script, "--refresh", home], {
 			encoding: "utf8",
 			input: JSON.stringify(input),
@@ -38,8 +38,12 @@ function fixture(t: TestContext) {
 	}
 	const run = (hosts: object[] = [], days = 0, zone?: string) => line(days, { hosts }, zone);
 	const rolling = (end: number, hosts: object[] = []): Rolling => line("hours", { hosts, end });
-	return { file, append, command, run, rolling };
+	const daily = (hosts: object[] = []): Record<string, Record<string, [number, number]>> => line("omp", { hosts });
+	return { file, append, command, run, rolling, daily };
 }
+// A computer's OMP requests and cost over all its days.
+const spent = (days: Record<string, [number, number]>) =>
+	Object.values(days).reduce(([n, c], [requests, cost]) => [n + requests, c + cost], [0, 0]);
 interface Rolling {
 	hours: { at: number; tokens: number; requests: number }[];
 	computers: { name: string; through: number }[];
@@ -162,7 +166,7 @@ test("Native logs replace app fallback across computers, retaining offline usage
 });
 
 test("Moved OMP sessions combine distinct answers while copies and provider variants collapse", (t) => {
-	const { file, run } = fixture(t);
+	const { file, run, daily } = fixture(t);
 	const db = new DatabaseSync(file(".omp/stats.db"));
 	db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,cost_total);
     INSERT INTO messages VALUES('/sessions/x/one_s.jsonl','a',${Date.parse(timestamp)},'gemini-3.7-flash','google',10,10,10,10,40,0.5);
@@ -170,6 +174,7 @@ test("Moved OMP sessions combine distinct answers while copies and provider vari
     INSERT INTO messages VALUES('/sessions/x/two_fork.jsonl','a',${Date.parse(timestamp)},'gemini-3.7-flash','google',10,10,10,10,40,0.5);
     INSERT INTO messages VALUES('/sessions/y/one_s.jsonl','b',${Date.parse(timestamp) + 86400000},'google/gemini-3.7-flash','openrouter',10,10,10,10,40,0.5);`);
 	const r = run();
+	assert.deepEqual(daily(), { local: { "2026-04-05": [1, 0.5], "2026-04-06": [1, 0.5] } });
 	db.close();
 	assert.deepEqual(r.usage.models, [
 		{ id: "gemini-3.7-flash", name: "Gemini 3.7 Flash", provider: "multiple", tokens: 80 },
@@ -209,8 +214,8 @@ test("Turns from days before a session had a ledger still count", (t) => {
 test("An OMP answer without a model counts and leaves the rest alone", (t) => {
 	const { append, file, run } = fixture(t);
 	const db = new DatabaseSync(file(".omp/stats.db"));
-	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','a',${Date.parse(timestamp)},NULL,'openai',90,10,0,0)`);
+	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','a',${Date.parse(timestamp)},NULL,'openai',90,10,0,0,0)`);
 	db.close();
 	append(".claude/projects/x/s.jsonl", claude("ok"));
 	assert.equal(run().totals.tokens, 165);
@@ -265,13 +270,13 @@ test("A malformed launcher file or transcript line does not discard neighboring 
 test("Shared OMP answers survive reindexing, and disappear when the source no longer counts them", (t) => {
 	const { file, run } = fixture(t);
 	const db = new DatabaseSync(file(".omp/stats.db"));
-	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0);
-    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0);`);
+	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0,0);
+    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0,0);`);
 	assert.equal(run().totals.tokens, 150);
 	db.exec(`DELETE FROM messages WHERE rowid=1;
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','new',${Date.parse(timestamp) + 20},'gpt-5.6','openai',5,5,0,0);`);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${Date.parse(timestamp)},'gpt-5.6','openai',140,10,0,0,0);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','new',${Date.parse(timestamp) + 20},'gpt-5.6','openai',5,5,0,0,0);`);
 	assert.equal(run().totals.tokens, 160);
 	db.exec("DELETE FROM messages");
 	db.close();
@@ -280,9 +285,9 @@ test("Shared OMP answers survive reindexing, and disappear when the source no lo
 test("Half-hour and quarter-hour zones assign OMP answers at local midnight", (t) => {
 	const { file, run } = fixture(t);
 	const db = new DatabaseSync(file(".omp/stats.db"));
-	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/a.jsonl','a',${Date.parse("2026-04-05T18:20:00Z")},'gpt-5.6','openai',50,10,0,0);
-    INSERT INTO messages VALUES('/sessions/x/a.jsonl','b',${Date.parse("2026-04-05T18:45:00Z")},'gpt-5.6','openai',80,10,0,0);`);
+	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/a.jsonl','a',${Date.parse("2026-04-05T18:20:00Z")},'gpt-5.6','openai',50,10,0,0,0);
+    INSERT INTO messages VALUES('/sessions/x/a.jsonl','b',${Date.parse("2026-04-05T18:45:00Z")},'gpt-5.6','openai',80,10,0,0,0);`);
 	db.close();
 	assert.equal(run([], 0, "Asia/Kolkata").totals.peakDay, "2026-04-06");
 	assert.equal(run([], 0, "Asia/Kathmandu").totals.peak, 150);
@@ -360,10 +365,10 @@ test("Rolling hours count cache once, split at exact edges, and give quiet hours
 		...[start - 1, start, end - hour - 1, end - hour, end - 1, end].map((ms, i) => at(`r${i}`, ms)),
 	);
 	const db = new DatabaseSync(file(".omp/stats.db"));
-	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4);
-    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4);
-    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','unmetered',${end - 5 * hour},'gpt-5.6','openai',0,0,0,0);`);
+	db.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4,0);
+    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','shared',${end - 5 * hour},'gpt-5.6','openai',1,2,3,4,0);
+    INSERT INTO messages VALUES('/sessions/x/one_b.jsonl','unmetered',${end - 5 * hour},'gpt-5.6','openai',0,0,0,0,0);`);
 	db.close();
 	const r = rolling(end);
 	assert.deepEqual(
@@ -429,11 +434,18 @@ test("History reaches the first usage without zeros, and the last day splits int
 	assert.equal(rolling(end, [{ host: "pc", name: "PC" }]).recent.rows.length, 4);
 });
 test("OMP sessions outside its own folder count once, with helper calls, subagents and calls without tokens", (t) => {
-	const { append, file, rolling, run } = fixture(t);
+	const { append, file, rolling, run, daily } = fixture(t);
 	const end = minuteNow(),
 		s = end / 1000;
 	const dir = "elsewhere/2026-12-12T17-15-22-964Z_01a26b40-8fd4-7014-8957-a78c7fa18ee4";
-	const usage = (input: number) => ({ input, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: input + 9 });
+	const usage = (input: number) => ({
+		input,
+		output: 2,
+		cacheRead: 3,
+		cacheWrite: 4,
+		totalTokens: input + 9,
+		cost: { total: input / 4 },
+	});
 	const answer = (id: string, ms: number, u: object) => ({
 		type: "message",
 		id,
@@ -455,8 +467,8 @@ test("OMP sessions outside its own folder count once, with helper calls, subagen
 	for (const [n, d] of [dir, dir.replace("964Z", "965Z").replace("8ee4", "8ee5"), "gone"].entries())
 		writeFileSync(file(`.omp/agent/custom-session-files/${n}`), file(`${d}.jsonl`));
 	const index = new DatabaseSync(file(".omp/stats.db"));
-	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','copied',${end - 800 * hour},'gpt-5.6','openai',1,2,3,4);`);
+	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','copied',${end - 800 * hour},'gpt-5.6','openai',1,2,3,4,0.25);`);
 	const expected = [
 		{ at: s - 3 * 3600, tokens: 10, requests: 2 },
 		{ at: s - 2 * 3600, tokens: 20, requests: 1 },
@@ -467,11 +479,33 @@ test("OMP sessions outside its own folder count once, with helper calls, subagen
 	assert.deepEqual(first.history.rows, [[s - 800 * 3600, 10, 1]]);
 	assert.ok(first.computers[0]!.through >= s);
 	assert.equal(run().totals.tokens, 70);
+	// The call in the index, then own, empty, the helper's and the subagent's: each once.
+	assert.deepEqual(spent(daily().local!), [5, 8.5]);
 	// OMP indexes the session later: still once.
-	index.exec(`INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','own',${end - 3 * hour},'gpt-5.6','openai',1,2,3,4)`);
+	index.exec(`INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','own',${end - 3 * hour},'gpt-5.6','openai',1,2,3,4,0.25)`);
 	index.close();
 	assert.deepEqual(used(rolling(end)), expected);
 	assert.equal(run().totals.tokens, 70);
+	assert.deepEqual(spent(daily().local!), [5, 8.5]);
+	// A cache from before it kept cost reads the sessions again.
+	const cache = new DatabaseSync(file(".cache/token-usage/usage.db"));
+	cache.exec("ALTER TABLE events DROP COLUMN cost");
+	cache.close();
+	assert.deepEqual(spent(daily().local!), [5, 8.5]);
+});
+test("A computer not read since requests were counted is left out of them until it is", (t) => {
+	const { file, command, append, daily } = fixture(t);
+	append(".claude/projects/x/s.jsonl", claude("a"));
+	const central = new DatabaseSync(file("machines.db"));
+	central.exec(`CREATE TABLE claims(device,agent,session,app,date,model,provider,tokens,fallback);
+    INSERT INTO claims VALUES('pc','omp','old','terminal','2026-04-05','gpt-5.6','openai',10,0);`);
+	central.close();
+	const hosts = [{ host: "pc", name: "PC" }];
+	command("ssh", "exit 1");
+	assert.deepEqual(daily(hosts), {});
+	const row = '["omp","new","terminal","2026-04-05","gpt-5.6","openai",0,0,0,0,0,3,1.5]';
+	command("ssh", `case "$*" in *%OS%*) echo Windows_NT;; *) cat >/dev/null; echo '${row}'; echo end ${"1".repeat(32)} 0;; esac`);
+	assert.deepEqual(daily(hosts), { pc: { "2026-04-05": [3, 1.5] } });
 });
 test("Antigravity calls take the time of their step; one without a time is unknown, and older caches are read again", (t) => {
 	const { file, rolling } = fixture(t);
@@ -515,8 +549,8 @@ test("A cache that kept only recent OMP minutes reads the older ones again", (t)
 	const { file, rolling } = fixture(t);
 	const end = minuteNow();
 	const index = new DatabaseSync(file(".omp/stats.db"));
-	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens);
-    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','old',${end - 2000 * hour},'gpt-5.6','openai',1,2,3,4);`);
+	index.exec(`CREATE TABLE messages(session_file,entry_id,timestamp,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_total);
+    INSERT INTO messages VALUES('/sessions/x/one_a.jsonl','old',${end - 2000 * hour},'gpt-5.6','openai',1,2,3,4,0);`);
 	index.close();
 	const old = [[end / 1000 - 2000 * 3600, 10, 1]];
 	assert.deepEqual(rolling(end).history.rows, old);

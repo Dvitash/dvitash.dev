@@ -1,7 +1,8 @@
 // Counts the tokens every agent and app used on this computer, and with `--refresh <dir>` (the computers and the end of
-// the rolling hours as JSON on stdin) on the others too, printing one `hours\t<rolling hours JSON>` line and one
-// `<days>\t<report JSON>` line per period. It reaches another computer by sending this very file to `node -` or
-// `bun -` over SSH, so it stays one self-contained CommonJS file.
+// the rolling hours as JSON on stdin) on the others too, printing one `hours\t<rolling hours JSON>` line, one
+// `omp\t<{computer: {day: [requests, cost]}} of OMP>` line and one `<days>\t<report JSON>` line per period. It reaches
+// another computer by sending this very file to `node -` or `bun -` over SSH, so it stays one self-contained CommonJS
+// file.
 // Local or SSH stdin. Only usage, IDs and timestamps leave this computer.
 const fs = require("node:fs"),
 	os = require("node:os"),
@@ -263,7 +264,7 @@ function omp(cache, app) {
 				.map((r) => [r.file, r.stamp]),
 		);
 		const scan =
-			db.prepare(`SELECT timestamp/${MINUTE} m,model,provider,sum(input_tokens) i,sum(output_tokens) o,sum(cache_read_tokens) r,sum(cache_write_tokens) w,count(*) n
+			db.prepare(`SELECT timestamp/${MINUTE} m,model,provider,sum(input_tokens) i,sum(output_tokens) o,sum(cache_read_tokens) r,sum(cache_write_tokens) w,count(*) n,total(cost_total) c
       FROM messages WHERE session_file=? GROUP BY 1,2,3`);
 		const save = cache.prepare("INSERT OR REPLACE INTO omp VALUES(?,?,?,?,?,?)");
 		for (const { f, n, t, v } of sessions) {
@@ -281,7 +282,7 @@ function omp(cache, app) {
 			const days = tally(3),
 				minutes = tally(1);
 			for (const a of scan.iterate(f)) {
-				days.add([day(a.m * MINUTE), name(a.model) || "unknown", a.provider, a.i, a.o, a.r, a.w]);
+				days.add([day(a.m * MINUTE), name(a.model) || "unknown", a.provider, a.i, a.o, a.r, a.w, 0, a.n, a.c]);
 				minutes.add([a.m, a.i + a.o + a.r + a.w, a.n]);
 			}
 			save.run(
@@ -308,7 +309,7 @@ function omp(cache, app) {
 		const duplicate = db.prepare(`SELECT timestamp,entry_id FROM messages WHERE timestamp>=? AND timestamp<?
       GROUP BY timestamp,entry_id HAVING count(*)>1`);
 		const extra =
-			db.prepare(`SELECT session_file,timestamp,model,provider,input_tokens i,output_tokens o,cache_read_tokens r,cache_write_tokens w
+			db.prepare(`SELECT session_file,timestamp,model,provider,input_tokens i,output_tokens o,cache_read_tokens r,cache_write_tokens w,cost_total c
       FROM messages WHERE timestamp=? AND entry_id=? ORDER BY session_file LIMIT -1 OFFSET 1`);
 		const put = cache.prepare("INSERT INTO copies VALUES(?,?)");
 		const { lo, hi } = db
@@ -328,6 +329,9 @@ function omp(cache, app) {
 							-a.o,
 							-a.r,
 							-a.w,
+							0,
+							-1,
+							-a.c,
 						]),
 					);
 	});
@@ -451,7 +455,8 @@ function transcript(agent, file, s, size, emit) {
 			if (!u) return;
 			const time = typeof m.timestamp === "number" ? m.timestamp : Date.parse(m.timestamp);
 			// The key by which the index knows it.
-			emit(ompSession(file), `${time}:${r.id}`, time, m.model, m.provider, [u.input, u.output, u.cacheRead, u.cacheWrite], s.cwd);
+			const tokens = [u.input, u.output, u.cacheRead, u.cacheWrite];
+			emit(ompSession(file), `${time}:${r.id}`, time, m.model, m.provider, tokens, s.cwd, 0, u.cost?.total);
 			return;
 		}
 		const ms =
@@ -604,8 +609,12 @@ function collect(output, known) {
     CREATE TABLE IF NOT EXISTS omp(file TEXT PRIMARY KEY,stamp,id,app,rows,minutes) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS copies(file,row);
     CREATE TABLE IF NOT EXISTS files(file TEXT PRIMARY KEY,size,stamp,state) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,minute,PRIMARY KEY(file,key)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS events(file,key,id,agent,app,model,provider,date,i,o,r,w,rank,minute,cost,PRIMARY KEY(file,key)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS memo(file TEXT PRIMARY KEY,stamp,data) WITHOUT ROWID`);
+	// REMOVE-AFTER: 2027-01-31 drop once every computer has read OMP again: earlier caches lack its requests and cost
+	if (!db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name='cost'").get())
+		db.exec(`BEGIN; ALTER TABLE events ADD COLUMN cost; DELETE FROM omp;
+      DELETE FROM files WHERE file IN (SELECT file FROM events WHERE agent='omp'); DELETE FROM memo; COMMIT`);
 	// REMOVE-AFTER: 2027-01-31 drop once every computer has read OMP's index again: earlier caches hold 31 days of its minutes
 	const { user_version } = db.prepare("PRAGMA user_version").get();
 	if (!user_version) db.exec("BEGIN; DELETE FROM omp; DELETE FROM memo; PRAGMA user_version=1; COMMIT");
@@ -638,8 +647,9 @@ function collect(output, known) {
 		},
 		ompStamp,
 	);
-	const put = db.prepare(`INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file,key) DO UPDATE SET
-    i=excluded.i,o=excluded.o,r=excluded.r,w=excluded.w WHERE excluded.i+excluded.o+excluded.r+excluded.w>i+o+r+w`);
+	const put = db.prepare(`INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(file,key) DO UPDATE SET
+    i=excluded.i,o=excluded.o,r=excluded.r,w=excluded.w,cost=excluded.cost
+    WHERE excluded.i+excluded.o+excluded.r+excluded.w>i+o+r+w`);
 	const roots = new Map(),
 		subdirs = {
 			codex: ["sessions", "archived_sessions"],
@@ -698,7 +708,7 @@ function collect(output, known) {
 			s.ino = info.ino;
 			s.prefix = hash(buf);
 		} else s = {};
-		function emit(id, response, ms, model, provider, tokens, cwd, rank = 0) {
+		function emit(id, response, ms, model, provider, tokens, cwd, rank = 0, cost = 0) {
 			// OMP's index counts its calls without tokens as requests too.
 			if (!name(id) || !name(model) || !Number.isFinite(ms) || !(agent === "omp" || tokens.some(count))) return;
 			const owner = app(id.split("/")[0], cwd);
@@ -714,6 +724,7 @@ function collect(output, known) {
 				...tokens.map(count),
 				rank,
 				Math.floor(ms / MINUTE),
+				Number.isFinite(cost) ? cost : 0,
 			);
 		}
 		db.exec("BEGIN");
@@ -782,6 +793,7 @@ function collect(output, known) {
 				"legacy",
 				...[a.key, a.id, a.agent, a.app, a.model, a.provider, day(a.ts), a.i, a.o, a.r, a.w, 0],
 				Math.floor(a.ts / MINUTE),
+				0,
 			);
 		db.exec("DROP TABLE legacy; COMMIT");
 	}
@@ -791,16 +803,17 @@ function collect(output, known) {
 		// A session copied into or out of OMP's own folder: the index has these calls already.
 		source(ompFile, (index, has) => {
 			if (!has("messages")) return;
-			const indexed = index.prepare("SELECT 1 FROM messages WHERE timestamp=? AND entry_id=? LIMIT 1"),
-				forget = db.prepare("DELETE FROM events WHERE agent='omp' AND key=?");
+			const indexed = index.prepare("SELECT 1 FROM messages WHERE timestamp=? AND entry_id=? LIMIT 1");
 			const calls = db.prepare("SELECT DISTINCT key FROM events WHERE agent='omp'").all();
 			const known = calls.filter(({ key }) => {
 				const at = key.indexOf(":");
 				return indexed.get(Number(key.slice(0, at)), key.slice(at + 1));
 			});
-			db.exec("BEGIN");
-			for (const { key } of known) forget.run(key);
-			db.exec("COMMIT");
+			// One pass: events has no index by key, and reading every session again brings back thousands of them.
+			if (known.length)
+				db.prepare("DELETE FROM events WHERE agent='omp' AND key IN (SELECT value FROM json_each(?))").run(
+					JSON.stringify(known.map((c) => c.key)),
+				);
 		});
 		const rows = tally(6),
 			minutes = tally(4);
@@ -821,7 +834,7 @@ function collect(output, known) {
 			.iterate()) {
 			const bound = app(a.id),
 				owner = bound === "terminal" ? a.app : bound;
-			rows.add([a.agent, a.id, owner, a.date, a.model, a.provider, a.i, a.o, a.r, a.w]);
+			rows.add([a.agent, a.id, owner, a.date, a.model, a.provider, a.i, a.o, a.r, a.w, 0, 1, a.cost ?? 0]);
 			if (a.minute !== null) used(a.agent, a.id, 0, [a.minute, a.i + a.o + a.r + a.w, 1]);
 		}
 		// T3 records a turn, not its requests: it counts as one.
@@ -835,8 +848,10 @@ function collect(output, known) {
 			sessions.get(k)[3].push(minute);
 		}
 		const body = JSON.stringify([
-			...[...rows.rows.values()].filter((r) => r[6] + r[7] + r[8] + r[9] > 0),
-			...fallback,
+			// OMP's calls without tokens are requests all the same.
+			...[...rows.rows.values()].filter((r) => r[6] + r[7] + r[8] + r[9] > 0 || r[11] > 0),
+			// Without the minute a T3 turn is counted at: a row's later fields are its requests and cost.
+			...fallback.map((r) => r.slice(0, 11)),
 			...sessions.values(),
 		]);
 		store.run("snapshot", stamp, body);
@@ -1012,12 +1027,15 @@ function refresh(dir, hosts, end) {
 	db.exec(`PRAGMA busy_timeout=10000;
     CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name,updated,state,error);
     CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY,version);
-    CREATE TABLE IF NOT EXISTS claims(device,agent,session,app,date,model,provider,tokens,fallback);
+    CREATE TABLE IF NOT EXISTS claims(device,agent,session,app,date,model,provider,tokens,fallback,requests,cost);
     CREATE TABLE IF NOT EXISTS minutes(device,agent,session,fallback,data);
     CREATE TABLE IF NOT EXISTS coverage(id TEXT PRIMARY KEY,through);
     CREATE INDEX IF NOT EXISTS sessions ON claims(agent,session,device,fallback);
     CREATE TABLE IF NOT EXISTS summary(day,body)`);
-	const put = db.prepare("INSERT INTO claims VALUES(?,?,?,?,?,?,?,?,?)"),
+	// REMOVE-AFTER: 2027-01-31 drop once Spark's machines.db has requests and cost
+	if (!db.prepare("SELECT 1 FROM pragma_table_info('claims') WHERE name='cost'").get())
+		db.exec("BEGIN; ALTER TABLE claims ADD COLUMN requests; ALTER TABLE claims ADD COLUMN cost; COMMIT");
+	const put = db.prepare("INSERT INTO claims VALUES(?,?,?,?,?,?,?,?,?,?,?)"),
 		putMinutes = db.prepare("INSERT INTO minutes VALUES(?,?,?,?,?)");
 	const ssh = [
 		"-T",
@@ -1067,7 +1085,7 @@ function refresh(dir, hosts, end) {
 						putMinutes.run(host, row[0], row[1], row[2], JSON.stringify(row[3]));
 						continue;
 					}
-					const [agent, id, app, date, model, provider, i, o, r, w, fallback = 0] = row;
+					const [agent, id, app, date, model, provider, i, o, r, w, fallback = 0, requests = 0, cost = 0] = row;
 					if (!name(agent) || !name(id) || !name(app) || !name(model) || !/^\d{4}-\d\d-\d\d$/.test(date))
 						throw Error();
 					put.run(
@@ -1080,6 +1098,8 @@ function refresh(dir, hosts, end) {
 						name(provider),
 						count(i) + count(o) + count(r) + count(w),
 						fallback,
+						count(requests),
+						Number.isFinite(cost) ? cost : 0,
 					);
 				}
 				db.prepare("INSERT OR REPLACE INTO versions VALUES(?,?)").run(host, version);
@@ -1119,19 +1139,41 @@ function refresh(dir, hosts, end) {
       FROM claims GROUP BY agent,session,device,fallback),
       ranked AS (SELECT *,row_number() OVER (PARTITION BY agent,session ORDER BY fallback,n DESC,device) rank,
         max(owner) OVER (PARTITION BY agent,session) origin FROM copies)
-      SELECT u.device,u.agent,coalesce(r.origin,'other') app,u.date,u.model,u.provider,sum(u.tokens) tokens
+      SELECT u.device,u.agent,coalesce(r.origin,'other') app,u.date,u.model,u.provider,sum(u.tokens) tokens,
+        sum(u.requests) requests,sum(u.cost) cost
       FROM claims u JOIN ranked r USING(agent,session,device,fallback) WHERE r.rank=1
       GROUP BY u.device,u.agent,3,u.date,u.model,u.provider`);
-		body = JSON.stringify(report(rows.iterate(), today));
+		// OMP's requests and cost, from the same copy of each session. A computer not read since claims have them is left
+		// out, and one whose sessions all count elsewhere is empty.
+		const omp = {};
+		for (const { device } of db
+			.prepare("SELECT DISTINCT device FROM claims WHERE agent='omp' AND requests IS NOT NULL")
+			.all())
+			omp[device] = {};
+		function* tokenRows() {
+			for (const row of rows.iterate()) {
+				if (row.agent === "omp" && row.requests !== null) {
+					const sum = (omp[row.device][row.date] ??= [0, 0]);
+					sum[0] += row.requests;
+					sum[1] += row.cost;
+				}
+				// Requests without tokens make no day, app or model of the token report.
+				if (row.tokens) yield row;
+			}
+		}
+		const periods = report(tokenRows(), today);
+		body = JSON.stringify([["omp", omp], ...periods]);
 		db.exec("DELETE FROM summary");
 		db.prepare("INSERT INTO summary VALUES(?,?)").run(today, body);
 	}
 	process.stdout.write(`hours\t${JSON.stringify(rolling(db, hosts, end))}\n`);
 	for (const [days, r] of JSON.parse(body)) {
-		r.updated = updated;
-		r.usage.devices = devices
-			.map((d) => ({ ...d, tokens: r.usage.devices[d.id] || 0 }))
-			.sort((a, b) => b.tokens - a.tokens);
+		if (days !== "omp") {
+			r.updated = updated;
+			r.usage.devices = devices
+				.map((d) => ({ ...d, tokens: r.usage.devices[d.id] || 0 }))
+				.sort((a, b) => b.tokens - a.tokens);
+		}
 		process.stdout.write(`${days}\t${JSON.stringify(r)}\n`);
 	}
 	db.close();
